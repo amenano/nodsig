@@ -820,14 +820,27 @@ def _sweep_unnamed(directory, manifest, order, prefix, why):
             print(f"  removed {name} ({why})", file=sys.stderr)
 
 
-def _in_fusion_window(state, manifest):
+def _in_fusion_window(state, manifest, proof=None):
     """True when a fusion sealed the archive and was killed before it
-    rewrote the state: runs are still named, and the watermark they
-    reach is the one the manifest already covers. Outside a crash this
-    cannot happen: a scan that adds runs moves the watermark past the
-    seal, and a completed fusion leaves no runs."""
-    return (manifest is not None and bool(state["runs"])
-            and state["last_height"] == manifest["identity"]["coverage"]["to"])
+    finished its commit. The usual mark: runs are still named, and the
+    watermark they reach is the one the manifest already covers. Outside
+    a crash this cannot happen: a scan that adds runs moves the watermark
+    past the seal, and a completed fusion leaves no runs.
+
+    A stretch that reveals nothing writes no run, and its fusion only
+    moves the seal to the watermark: killed between the two manifests, it
+    leaves no run to mark the window. The mark is then the proof, still
+    the previous one: not the proof the new archive names, and sealed
+    beside the archive the new one was fused onto."""
+    if (manifest is None
+            or state["last_height"] != manifest["identity"]["coverage"]["to"]):
+        return False
+    if state["runs"]:
+        return True
+    return (proof is not None
+            and proof["fingerprint"] != manifest["build"]["proof"]["fingerprint"]
+            and proof["build"]["parent"]["fingerprint"]
+            == manifest["build"]["fused_onto"])
 
 
 def _check_proof(state, manifest, proof):
@@ -858,7 +871,7 @@ def _check_proof(state, manifest, proof):
             and proof["build"]["parent"]["fingerprint"]
             == manifest["fingerprint"]):
         return
-    if _in_fusion_window(state, manifest):
+    if _in_fusion_window(state, manifest, proof):
         before = None if proof is None else \
             proof["build"]["parent"]["fingerprint"]
         if before == manifest["build"]["fused_onto"]:
@@ -926,7 +939,7 @@ def run_scan(rpc_url, auth, end_height, archive_dir,
         print(f"growing a sealed archive from its watermark "
               f"{state['last_height']:,}", file=sys.stderr)
     if manifest is not None:
-        if _in_fusion_window(state, manifest):
+        if _in_fusion_window(state, manifest, _load_proof(archive_dir)):
             raise ScanError(
                 "a fusion was interrupted after sealing the archive and "
                 "before rewriting the state: run `merge` to finish it, "
@@ -1256,7 +1269,12 @@ def run_merge(archive_dir):
                    "not named by the manifest")
     _sweep_unnamed(proof_dir, proof, PROOF_ORDER, "proof_",
                    "not named by the proof's manifest")
-    if not state["runs"] and manifest is not None:
+    # Nothing to fuse only when the seal already stands on the watermark:
+    # a scan over a stretch that revealed nothing writes no run but moves
+    # the watermark, and the seal must follow it.
+    if (not state["runs"] and manifest is not None
+            and manifest["identity"]["coverage"]["to"] == state["last_height"]
+            and not _in_fusion_window(state, manifest, proof)):
         print("nothing to fuse: no runs since the last merge.")
         return manifest["fingerprint"]
     _check_proof(state, manifest, proof)
@@ -1620,7 +1638,8 @@ def run_verify(archive_dir, deep=False):
                   == manifest["fingerprint"]
                   and manifest["build"]["proof"]["fingerprint"]
                   == proof["fingerprint"])
-        if not paired and state and _in_fusion_window(state, manifest):
+        if not paired and state and _in_fusion_window(state, manifest,
+                                                      proof):
             raise ScanError(
                 "a fusion was interrupted between the archive's manifest "
                 "and the proof's: run `merge` to finish it, then verify")

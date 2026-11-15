@@ -308,7 +308,8 @@ def _phase_merge(store):
                 buf.clear()
         while height < cov_to:
             height += 1
-            offsets += rows.to_bytes(OFF, "big")
+            if height > 1 or sealed_to:     # height 1 is already written
+                offsets += rows.to_bytes(OFF, "big")
         offsets += rows.to_bytes(OFF, "big")    # the closing entry
         kf.write(buf)
         of.write(offsets)

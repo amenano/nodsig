@@ -2160,3 +2160,65 @@ def test_the_native_road_seals_the_same_archive_and_headers(tmp):
     check(py[3] == nat[3] and py[4] == nat[4],
           "the header archive must be the same on both roads")
     print("ok  native road: same archive, same proof, same headers")
+
+
+def test_a_stretch_that_reveals_nothing_still_moves_the_seal(tmp):
+    """Heights 4 and 5 of the header chain reveal no key the archive
+    does not already hold, so a scan over them writes no run. The
+    watermark is the state's, and the seal must follow it: an archive
+    grown 1..3 then 4..5 is the archive of a one-shot scan to 5, the
+    same coverage and the same fingerprint."""
+    import test_headers as th
+    chain, _model = th.headers_chain()
+
+    def scan(d, end):
+        server, url = trs.serve(chain)
+        try:
+            ra.run_scan(url, "user:pass", end, d, batch_size=2,
+                        checkpoint_every=2)
+        finally:
+            server.shutdown()
+
+    one = os.path.join(tmp, "one")
+    scan(one, 5)
+    fp_one = ra.run_merge(one)
+
+    two = os.path.join(tmp, "two")
+    scan(two, 3)
+    ra.run_merge(two)
+    scan(two, 5)
+    check(not ra._load_state(two)["runs"],
+          "the premise: heights 4..5 must write no run")
+    fp_two = ra.run_merge(two)
+    cov = ra._load_manifest(two)["identity"]["coverage"]["to"]
+    check(cov == 5, f"the seal stayed at {cov} after a scan to 5")
+    check(fp_two == fp_one,
+          f"grown in two takes {fp_two[:16]} != one-shot {fp_one[:16]}")
+
+    # The same fusion killed between its two manifests: the new archive
+    # beside the previous proof, and no run left to mark the window. A
+    # scan must refuse on top, and the next merge must finish it.
+    want = _sealed_bytes(one)
+    cut = os.path.join(tmp, "cut")
+    scan(cut, 3)
+    ra.run_merge(cut)
+    scan(cut, 5)
+    clone = os.path.join(tmp, "cut_clone")
+    shutil.copytree(cut, clone)
+    ra.run_merge(clone)
+    for name in os.listdir(clone):
+        if name.startswith("archive_") or name == ra.MANIFEST_NAME:
+            shutil.copyfile(os.path.join(clone, name),
+                            os.path.join(cut, name))
+    try:
+        scan(cut, 5)
+        fail("a scan ran on top of an interrupted fusion with no runs")
+    except ra.ScanError as e:
+        check("merge" in str(e), f"the refusal must name the way out: {e}")
+    ra.run_merge(cut)
+    check(_sealed_bytes(cut) == want,
+          "the completed fusion differs from the uninterrupted one")
+    ra.run_verify(cut, deep=True)
+    print("ok  merge: a stretch with no reveal moves the seal to the "
+          "watermark, equals a one-shot scan, and a kill between its "
+          "manifests is finished by the next merge")

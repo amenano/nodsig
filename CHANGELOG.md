@@ -21,6 +21,66 @@ contract, the **CLI** is convenience, and `reveal-archive-v2` inside a tool
 numbered 1.3.0 is not a discrepancy. Artifacts are identified by their
 fingerprint, never by a tag.
 
+## 3.4.3 (three corrections found on a synthetic chain)
+
+Three corrections, and nothing else: no format moves, no fingerprint of a
+published artifact moves, no command changes. Each case was found on a
+synthetic chain, and each has a test that fails without its correction.
+
+**`nonces address` read the census to a height its file did not reach.** The
+census's horizon came from its state, which counts the runs a later scan left
+unfused, while the lookup searches the fused file only. With runs pending, a
+lock that signed above the fused height showed its signatures in the index
+and none in the census, and the command refused the two as different chains;
+a stranger's sighting above that height would have gone uncounted instead. The
+horizon is now the height the fused file covers, and the lock line prints it.
+
+**`firstreveal build` could not seal an archive that reveals nothing.** The
+loop that closes the offsets wrote the entry of height 1 a second time when no
+row had written it, so `first_off.bin` held one entry too many and the seal
+refused it. Only an archive with zero revelations reaches this; the table it
+seals now is the empty one the format describes, and growing it afterwards
+equals a fresh build.
+
+**`archive merge` left the seal below the watermark after a scan that wrote
+no run.** A stretch of chain that reveals no key the archive does not already
+hold writes no run, so `merge` printed "nothing to fuse" and left the manifest
+at the old height while the state stood at the new one: the archive declared
+less than it had read, and a child sealed higher than its parent could be
+refused by whoever compared them. The fusion now runs whenever the seal is
+below the watermark, and lands on the bytes of a one-shot scan.
+
+That fusion has a crash window of its own: killed between the archive's
+manifest and the proof's, it leaves no run to mark the window, which is what
+the code looked for, and the archive would have been refused from then on as
+standing beside a proof it was not sealed with. The window is now recognized by
+the proof as well: the previous one, sealed beside the archive the new one was
+fused onto. A scan refuses on top of it and the next `merge` finishes it, as
+for a fusion with runs.
+
+### Command line
+
+Nothing changed. `nonces address` may print a lower census height than
+before, when the census has runs not fused yet: the height it actually reads.
+
+### Formats
+
+Nothing changed, and no byte of a published artifact moves.
+
+### Do your artifacts still work?
+
+Yes, all of them, as they are. The merge case needs a scanned stretch in which
+no block reveals a key: on the real chain only a very short extension can be
+that, made of blocks with nothing but a coinbase paying to a hash. An archive
+whose last scan was such a stretch kept its seal at the height before it;
+the next `merge` under this release moves the seal to the watermark, on the
+fingerprint a one-shot scan to that height gives. The published artifacts
+were each sealed by a merge that fused runs, and are unaffected.
+
+### Documentation
+
+Nothing changed: no document described these cases.
+
 ## 3.4.2 (a scan refuses before it changes anything)
 
 A correction, and nothing else: no format moves, no fingerprint moves, no

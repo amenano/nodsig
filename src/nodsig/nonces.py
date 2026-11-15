@@ -1703,7 +1703,9 @@ def run_address(addresses, index_dir, derived_dir, client, nonces_dir=None,
     census_to = None
     if nonces_dir:
         census = open_sorted(nonces_dir)
-        census_to = _load_state(nonces_dir)["last_height"]
+        # What the fused file covers, not the state's watermark: runs a
+        # later scan left unfused are not in the file `find` searches.
+        census_to = _load_state(nonces_dir)["merged_height"]
     stats = new_stats()
     p = lambda *a: print(*a, file=out)
     findings = 0

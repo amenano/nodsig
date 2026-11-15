@@ -184,6 +184,36 @@ def test_append_equals_rebuild(tmp, blocks):
           "archive, and a same-seal re-run is a no-op")
 
 
+def test_an_archive_that_reveals_nothing_seals_an_empty_table(tmp, blocks):
+    # Height 1 of the synthetic chain reveals no key: the archive seals
+    # with zero keys records, and the table over it is zero rows with
+    # one offset per height plus the closing entry, all zero. Growing
+    # the archive afterwards appends onto that empty seal and must equal
+    # a fresh build.
+    d = _merged_archive(tmp, blocks, "fr_empty", end=1)
+    out = os.path.join(tmp, "fr_empty_table")
+    fr.run_build(d, out)
+    manifest, got = _read_firstreveal(out)
+    check(got == _expected_files(cov_to=1),
+          f"the empty table is not the model's: got "
+          f"{got[0].hex()} / {got[1].hex()}")
+    check(manifest["build"]["rows"] == 0, "an empty table counts rows")
+
+    server, url = trs.serve(blocks)
+    try:
+        ra.run_scan(url, "user:pass", 4, d,
+                    batch_size=2, checkpoint_every=2)
+    finally:
+        server.shutdown()
+    ra.run_merge(d)
+    fp_append = fr.run_build(d, out)
+    fp_fresh = fr.run_build(d, os.path.join(tmp, "fr_empty_fresh"))
+    check(fp_append == fp_fresh,
+          f"append onto an empty seal {fp_append} != fresh {fp_fresh}")
+    print("ok  firstreveal: an archive with no reveal seals an empty "
+          "table, and the append onto it equals a fresh build")
+
+
 def test_build_over_an_archive_that_does_not_extend_the_table_is_refused(
         tmp, blocks, archive):
     """The twin of firstspend's rule: the append fuses the re-emitted

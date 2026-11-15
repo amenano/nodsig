@@ -1533,6 +1533,41 @@ def test_the_census_line_counts_only_what_the_index_covers(tmp):
     assert "census:" not in text, text
 
 
+def test_the_census_line_counts_only_what_the_census_has_fused(tmp):
+    """The twin of the line above, on the census's side. The census is
+    fused through height 3 and a later scan left heights 4 and 5 as runs
+    not fused yet: its state says 5, its searchable file stops at 3. The
+    COPY lock signs at heights 4 and 5, so a horizon read off the state
+    finds the lock's two signatures in the index and none in the fused
+    file, and calls the two artifacts different chains. The census's
+    horizon is what its fused file covers."""
+    blocks, _txids = address_chain()
+    graph = toi.emit_graph(tmp, blocks, "pend_graph")
+    index = os.path.join(tmp, "pend_index")
+    oi.run_build(graph, index)
+    derived = os.path.join(tmp, "pend_derived")
+    dv.run_build(index, derived)
+    census = os.path.join(tmp, "pend_nonces")
+    archive = os.path.join(tmp, "pend_archive")
+    server, url = trs.serve(blocks)
+    try:
+        ra.run_scan(url, "user:pass", 3, archive,
+                    batch_size=2, checkpoint_every=2, nonces_dir=census)
+        nn.run_merge(census)
+        ra.run_scan(url, "user:pass", 5, archive,
+                    batch_size=2, checkpoint_every=2, nonces_dir=census)
+        assert nn._load_state(census)["runs"], "the premise: runs pending"
+        client = trs.rs.RpcClient(url, "user:pass")
+        sink = io.StringIO()
+        nn.run_address([ADDR_COPY], index, derived, client,
+                       nonces_dir=census, out=sink)
+    finally:
+        server.shutdown()
+    text = sink.getvalue()
+    assert "index through height 5, census through height 3" in text, text
+    assert f"REPEATED NONCE {point_of(N_COPY).hex()}" in text
+
+
 def test_merge_sweeps_what_the_state_does_not_name(owner_setup):
     """Index, derivatives and the two tables sweep crash leftovers on
     every command; the census did so only in the scan, and a kill
