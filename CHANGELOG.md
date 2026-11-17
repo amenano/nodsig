@@ -21,6 +21,53 @@ contract, the **CLI** is convenience, and `reveal-archive-v2` inside a tool
 numbered 1.3.0 is not a discrepancy. Artifacts are identified by their
 fingerprint, never by a tag.
 
+## 3.4.4 (an append of the nonce census counted its repeated points twice)
+
+A correction, and nothing else: no format moves, no fingerprint moves, no
+command changes.
+
+**`nonces merge` refused to seal an append.** A fusion with a previous
+generation fuses the new runs through the k-way stage, which counts the pairs
+of equal points it meets, and then walks the result beside the base record by
+record, which counts every adjacent pair again. Under the rule of the nonce
+census nothing is dropped, so the pairs inside the runs reached the walk and
+were counted by both; the two counts were added. The census compares that
+total with a pass over the file it wrote, found more pairs counted than the
+file holds, and refused to seal, as it should: the fused bytes were right, the
+counter was not. The stage's count is now added only under the rules that
+reduce a pair before the walk can see it (`last` and the combining rules),
+which is where it was always needed. The nonce census is the only artifact
+that fuses under the rule that drops nothing with a base beside it: the index,
+the derivatives and `firstspend` fuse under `last`, and their counts were right.
+
+The first real append of the census found it: a handful of pairs counted
+twice over millions. The randomized test of the stage beside a base never drew an equal
+pair inside a run on this road; a new test writes the shapes out (a pair and a
+group of three inside a run, a pair across two runs, a run point equal to a
+base point, a pair inside the base) on both roads of the stage, and fails
+without the change.
+
+### Command line
+
+Nothing changed.
+
+### Formats
+
+Nothing changed, and no byte of a published artifact moves.
+
+### Do your artifacts still work?
+
+Yes, all of them, as they are. The count was wrong only in the fusion, and
+the seal compares it with a pass over the file it wrote: a census whose counts
+disagreed was refused, never sealed, so every sealed census, the published ones
+included, passed that comparison. A refused append left the previous generation
+in place, because the check runs before the commit: run `nonces merge` again
+under this release and it seals.
+
+### Documentation
+
+Nothing changed: no document described the count of the stage.
+
 ## 3.4.3 (three corrections found on a synthetic chain)
 
 Three corrections, and nothing else: no format moves, no fingerprint of a

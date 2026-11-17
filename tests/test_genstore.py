@@ -1054,3 +1054,39 @@ def test_split_is_slicing_and_keeps_a_bounded_cache():
     check(grown <= 4 * genstore._SPLIT_BITS,
           f"the cache grew by {grown} formats: it must stay bounded")
     print(f"ok  _split: slicing's answers, {grown} formats cached for 4 shapes")
+
+
+def test_bulk_stage_with_a_base_counts_each_pair_once(tmp):
+    """A base to gallop over and the runs as cursors, under the rule
+    that drops nothing: the append of the nonce census. The pairs inside
+    a run are counted by the k-way stage AND reach the per-record loop
+    as adjacent records, so the stage's count must not be added on top.
+    It was, and the census refused its own fusion on a real append.
+    The random matrix above
+    never drew an equal pair inside a run on this road; here every
+    shape is written out: a pair inside one run, a group of three, a
+    pair across two runs, a run key equal to a base key, and a base
+    pair. Both roads of the stage, where the kernel is built."""
+    from nodsig import kernel
+    k = lambda i: (i).to_bytes(4, "big")                     # noqa: E731
+    base_rows = sorted([k(2 * i) for i in range(400)] + [k(100)])  # a base pair
+    runs_rows = [sorted([k(7), k(7), k(9), k(11), k(11), k(11)]),  # pair, group of 3
+                 sorted([k(9), k(13), k(100), k(501)]),            # across runs, = base
+                 sorted([k(603), k(603)])]
+    roads = ["native", "python"] if kernel.available() else ["python"]
+    for dedup in (None, "last"):
+        want = reference([base_rows] + runs_rows, 4, 4, 4, 16, dedup)
+        for road in roads:
+            saved = kernel._native
+            if road == "python":
+                kernel._native = None
+            try:
+                for slab in (4, 4 * 7, 8 << 20):
+                    got = fuse_one_way(tmp, True, base_rows, runs_rows, 4, 4, 4,
+                                       16, dedup, slab, False, runs_as="cursors")
+                    for name, a, b in zip(("bytes", "ladder", "dups"), want, got):
+                        check(a == b, f"{road} road, rule {dedup}, slab {slab}: "
+                                      f"{name} differs\n   want {a!r}\n   got  {b!r}")
+            finally:
+                kernel._native = saved
+    print(f"ok  bulk stage beside a base: each pair counted once ({', '.join(roads)})")

@@ -812,7 +812,14 @@ def merge_to_file(sources, out_path, rec, key_len, ladder_path,
     if pending is not None:
         writer.add(pending)
     records, sha, ladder_sha = writer.close()
-    if bulk is not None:
+    if bulk is not None and (keep_last or combine is not None):
+        # The stage's count joins the loop's only for the pairs the loop
+        # never saw: the ones a rule reduced inside a blob. Under
+        # dedup=None the stage drops nothing, every pair it counted
+        # reaches the loop above as two adjacent records, and the loop
+        # has counted it already; adding it again counted the pairs
+        # inside the runs twice whenever a base was beside them (an
+        # append of the nonce census, refused by its own check).
         dups += bulk.dups
     return records, sha, ladder_sha, dups
 
