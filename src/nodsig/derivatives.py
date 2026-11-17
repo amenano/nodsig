@@ -961,6 +961,24 @@ def run_build(index_dir, derived_dir, flush_records=8_000_000,
         index.close()
 
 
+def _fee_tail_sum(path, start_tx, slab_bytes=IO_CHUNK):
+    """The satoshis of the fees from transaction `start_tx` to the end
+    of fees.bin: what a rewind takes off the committed total.
+
+    Read in whole-record slabs (`read_slabs`). The tail used to be read
+    in fixed 8 MiB pieces, which 7-byte records do not divide: from the
+    second piece on every record was split across two reads and summed
+    as two wrong numbers, so a rewind that dropped more than 8 MiB of
+    fees committed a total its own seal then refused. `slab_bytes` is
+    there for the tests, which make the slab smaller than the tail."""
+    dropped = 0
+    for slab in read_slabs(path, FEE_REC, slab_bytes=slab_bytes,
+                           start_record=start_tx, error=OutpointError):
+        for i in range(0, len(slab), FEE_REC):
+            dropped += int.from_bytes(slab[i:i + FEE_REC], "big")
+    return dropped
+
+
 def run_rewind(index_dir, derived_dir):
     """Take sealed derivatives back to the height their index now
     covers, so that their bytes equal those of a build that had
@@ -1023,16 +1041,7 @@ def run_rewind(index_dir, derived_dir):
             # a few records against re-reading the whole surviving file,
             # and the seal repeats the full re-add anyway, so the one
             # independent road is kept where it was.
-            dropped = 0
-            with open(store.path("fees.bin"), "rb") as f:
-                f.seek(n_tx_cut * FEE_REC)
-                while True:
-                    tail = f.read(8 * 2**20)
-                    if not tail:
-                        break
-                    for i in range(0, len(tail), FEE_REC):
-                        dropped += int.from_bytes(tail[i:i + FEE_REC],
-                                                  "big")
+            dropped = _fee_tail_sum(store.path("fees.bin"), n_tx_cut)
             state["totals"]["total_fees_sats"] -= dropped
             for name, _rec, count in (("tx_inputs", TXIN_REC, n_sp_cut),
                                       ("fees", FEE_REC, n_tx_cut)):

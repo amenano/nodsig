@@ -21,6 +21,49 @@ contract, the **CLI** is convenience, and `reveal-archive-v2` inside a tool
 numbered 1.3.0 is not a discrepancy. Artifacts are identified by their
 fingerprint, never by a tag.
 
+## 3.4.5 (a rewind of the derivatives summed its fee tail in pieces that split records)
+
+A correction, and nothing else: no format moves, no fingerprint moves, no
+command changes.
+
+**`derived rewind` committed a wrong fee total and its seal refused it.** A
+rewind takes the fees of the transactions it drops off the committed total,
+and read that tail of `fees.bin` in fixed 8 MiB pieces. A fee is 7 bytes and 7
+does not divide 8 MiB: from the second piece on every record was split across
+two reads and summed as two wrong numbers. The seal re-adds the whole file and
+compares it with the committed total, so it refused, as it should; the files
+themselves were cut right, since the cut does not depend on that sum. The tail
+is now read with `read_slabs`, which only ever yields whole records. Only a
+rewind that drops more than 8 MiB of fees, about 1.2 million transactions,
+reached the bug, which is why the synthetic chains of the tests never did.
+
+The first real rewind of the derivatives found it. A new test sums the tail in
+slabs smaller than it and not a multiple of 7, shows that the old piecewise
+reading differs, and rewinds a chain with the tail read two records at a time.
+
+### Command line
+
+Nothing changed.
+
+### Formats
+
+Nothing changed, and no byte of a published artifact moves.
+
+### Do your artifacts still work?
+
+Yes, all of them, as they are. A build and an append never read the tail; a
+rewind that dropped less than 8 MiB of fees summed it right. A rewind that was
+refused left `history` fused and `fees.bin` and `tx_inputs.bin` cut, with a
+wrong total in its state and the phase at `seal`: the previous manifest is
+still beside it, and nothing was sealed. Its fee total is the one the
+derivatives were sealed with at the target height, if you have that manifest;
+otherwise rebuild them from the index (`derived build` into an empty
+directory), which reaches the same fingerprint.
+
+### Documentation
+
+Nothing changed: no document described how the tail is read.
+
 ## 3.4.4 (an append of the nonce census counted its repeated points twice)
 
 A correction, and nothing else: no format moves, no fingerprint moves, no

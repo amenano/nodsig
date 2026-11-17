@@ -1191,3 +1191,48 @@ def test_supply_walks_the_coinbases_forward(dbuilt, monkeypatch):
           "the forward walk must write the very same CSV")
     check("ok  coinbase <= subsidy + fees on every block" in buf.getvalue(),
           "and reach the same answer on the identity")
+
+
+def test_rewind_reads_the_fee_tail_in_whole_records(tmp):
+    """The fees a rewind takes off the committed total are read in slabs,
+    and a slab must hold whole 7-byte records. The tail was read in
+    fixed 8 MiB pieces, which 7 does not divide: on a real rewind of
+    tens of millions of transactions every record after the first piece was split
+    across two reads, the total committed was wrong, and the seal
+    refused it. Here the slab is made smaller than the tail and not a
+    multiple of 7, which is the same shape at a size a test can hold;
+    the piecewise sum of the old reading is shown to differ, so the
+    test would see it come back."""
+    import random
+    rng = random.Random(20261117)
+    fees = [rng.randrange(0, 2**40) for _ in range(5000)]
+    path = os.path.join(tmp, "fees_tail.bin")
+    with open(path, "wb") as f:
+        f.write(b"".join(v.to_bytes(dv.FEE_REC, "big") for v in fees))
+    for start in (0, 1, 1234, 4999, 5000):
+        for slab in (dv.FEE_REC, 10, 8 * 1024, 8 * 2**20):
+            got = dv._fee_tail_sum(path, start, slab_bytes=slab)
+            check(got == sum(fees[start:]),
+                  f"tail from {start} in slabs of {slab} B: {got} != "
+                  f"{sum(fees[start:])}")
+    # the old reading, pieces of 10 B: what the slab rule prevents
+    with open(path, "rb") as f:
+        old = 0
+        while True:
+            piece = f.read(10)
+            if not piece:
+                break
+            for i in range(0, len(piece), dv.FEE_REC):
+                old += int.from_bytes(piece[i:i + dv.FEE_REC], "big")
+    check(old != sum(fees), "the piecewise sum must differ, or this test "
+                            "no longer shows the case it guards")
+    # and a whole rewind with the tail read two records at a time
+    real = dv._fee_tail_sum
+    dv._fee_tail_sum = lambda p, s: real(p, s, slab_bytes=2 * dv.FEE_REC + 3)
+    try:
+        blocks, _ = derived_chain()
+        derived, ref = _rewound_pair(tmp, blocks, 4, "rw_slab")
+        _same_derived(derived, ref, "rewind 5→4, fee tail in small slabs")
+    finally:
+        dv._fee_tail_sum = real
+    print("ok  rewind: the fee tail is summed in whole records, any slab")
