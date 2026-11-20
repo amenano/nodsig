@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""
+columns.py — questions asked of a slab of fixed-width records a BYTE
+COLUMN at a time, instead of a record at a time.
+
+WHY THIS EXISTS
+===============
+Several phases walk a file of billions of records to change, or to
+count, a handful of them: the spender array rewritten to set the slots
+of one day of spends, the same array re-read to find the edges of one
+cycle, the history summed into three numbers at every seal. Written as
+a loop over records, each of those is a step of Python per record, and
+on the 2026 chain that was most of the cost of an append (about three
+quarters of the two appends of a day, measured).
+
+The j-th byte of every record of a slab is one strided slice,
+`slab[j::rec]`, and read as one big integer it can be OR-ed, AND-ed,
+masked and counted in C. So the questions are asked of columns:
+
+    which rows have a field that is not zero         (an OR of columns)
+    which rows have a field that is all 0xFF         (an AND of columns)
+    which rows MAY have a field at or above a value  (two columns)
+    the sum of a big-endian field over chosen rows   (bit planes)
+
+and only the few rows a question singles out are looked at whole. The
+answers are exact: a test that narrows (`AtOrAbove`) returns
+CANDIDATES, a superset, and its callers compare each one in full.
+
+Nothing here reads a file or knows a format: slabs in, integers and
+flag strings out, standard library only. The equivalence of every road
+built on these with the per-record loop it replaced is pinned by the
+suite on random slabs, against references written the old way.
+
+A FLAG STRING is `bytes` with one byte per row, 1 where the row
+answers yes and 0 where it does not; `positions` walks its ones.
+"""
+
+from functools import lru_cache
+
+# translate() tables: any non-zero byte to 0xFF (a mask byte) or to 1
+# (a flag byte).
+NONZERO_FF = bytes([0] + [255] * 255)
+NONZERO_01 = bytes([0] + [1] * 255)
+ALL_FF_01 = bytes([0] * 255 + [1])
+
+
+def column(slab, off, rec):
+    """Byte `off` of every `rec`-byte record of `slab`, as one integer
+    (the first record in the most significant byte)."""
+    return int.from_bytes(slab[off::rec], "big")
+
+
+def nonzero_rows(slab, off, width, rec, n):
+    """Flag string: 1 where the `width`-byte field at `off` is not
+    all zero."""
+    acc = 0
+    for c in range(off, off + width):
+        acc |= column(slab, c, rec)
+    return acc.to_bytes(n, "big").translate(NONZERO_01)
+
+
+def all_ff_rows(slab, off, width, rec, n):
+    """Flag string: 1 where the `width`-byte field at `off` is all
+    0xFF (the marker of a slot with more than one spender)."""
+    acc = (1 << (8 * n)) - 1
+    for c in range(off, off + width):
+        acc &= column(slab, c, rec)
+    return acc.to_bytes(n, "big").translate(ALL_FF_01)
+
+
+def flags_or(a, b):
+    """The union of two flag strings of one length."""
+    return (int.from_bytes(a, "big") | int.from_bytes(b, "big")).to_bytes(
+        len(a), "big")
+
+
+def flags_and(a, b):
+    """The intersection of two flag strings of one length."""
+    return (int.from_bytes(a, "big") & int.from_bytes(b, "big")).to_bytes(
+        len(a), "big")
+
+
+def positions(flags):
+    """The row numbers of the ones of a flag string, ascending."""
+    find, i = flags.find, flags.find(1)
+    while i >= 0:
+        yield i
+        i = find(1, i + 1)
+
+
+class AtOrAbove:
+    """The rows whose big-endian field MAY be at or above `threshold`
+    (bytes of the field's width), judged on its first two SIGNIFICANT
+    bytes: a byte before them not zero, or the first significant byte
+    above the threshold's, or equal with the next one at or above.
+
+    The answer is a superset; the caller compares each candidate in
+    full. Starting from the threshold's first byte that is not zero is
+    what keeps the candidates few whatever the size of the numbers: on
+    small ordinals a test on the first two bytes would name every row.
+    A field of all 0xFF is always a candidate."""
+
+    def __init__(self, threshold):
+        width = len(threshold)
+        k = next((i for i, v in enumerate(threshold) if v), width - 1)
+        tk = threshold[k]
+        self.width = width
+        self.k = k
+        self.gt = bytes(1 if v > tk else 0 for v in range(256))
+        self.eq = bytes(1 if v == tk else 0 for v in range(256))
+        self.ge_next = (bytes(1 if v >= threshold[k + 1] else 0
+                              for v in range(256))
+                        if k + 1 < width else None)
+
+    def flags(self, slab, off, rec, n):
+        k = self.k
+        colk = slab[off + k::rec]
+        equal = int.from_bytes(colk.translate(self.eq), "big")
+        if self.ge_next is not None:
+            equal &= int.from_bytes(
+                slab[off + k + 1::rec].translate(self.ge_next), "big")
+        acc = int.from_bytes(colk.translate(self.gt), "big") | equal
+        if k:
+            high = 0
+            for c in range(off, off + k):
+                high |= column(slab, c, rec)
+            acc |= int.from_bytes(
+                high.to_bytes(n, "big").translate(NONZERO_01), "big")
+        return acc.to_bytes(n, "big")
+
+
+@lru_cache(maxsize=4)
+def _planes(n):
+    """The eight bit planes of an n-byte integer: plane j has bit j set
+    in every byte. Cached by size, because a pass uses one slab size
+    (and one shorter last slab)."""
+    return tuple(int.from_bytes(bytes([1 << j]) * n, "big")
+                 for j in range(8))
+
+
+def byte_column_sum(col, n):
+    """The sum of the n bytes of the integer `col`: eight population
+    counts, one per bit plane, and no step per byte."""
+    total = 0
+    for j, plane in enumerate(_planes(n)):
+        total += (col & plane).bit_count() << j
+    return total
+
+
+def field_sum(slab, off, width, rec, n, mask=None):
+    """The sum of the big-endian `width`-byte field at `off` over the n
+    rows of `slab`, or over the rows whose byte in `mask` (an integer
+    of n bytes, 0x00 or 0xFF per row) is 0xFF."""
+    total = 0
+    for c in range(width):
+        col = column(slab, off + c, rec)
+        if mask is not None:
+            col &= mask
+        if col:
+            total += byte_column_sum(col, n) << (8 * (width - 1 - c))
+    return total
+
+
+def mask_of(flags):
+    """A flag string as a mask integer (0xFF per flagged row)."""
+    return int.from_bytes(flags.translate(NONZERO_FF), "big")
+
+
+def adjacent_differ(slab, off, width, rec, n):
+    """How many rows differ from the row before them on the `width`
+    bytes at `off` (row 0 is not counted: it has no row before it in
+    this slab). Each column is XOR-ed with itself moved one row down,
+    so a zero byte is a pair that agrees on it."""
+    if n < 2:
+        return 0
+    diff = 0
+    for c in range(off, off + width):
+        col = column(slab, c, rec)
+        diff |= col ^ (col >> 8)
+    # The top byte is row 0 against nothing.
+    return (n - 1) - diff.to_bytes(n, "big")[1:].count(0)

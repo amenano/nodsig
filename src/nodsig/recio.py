@@ -187,14 +187,28 @@ def read_fixed(path, rec, expect_sha=None, slab_bytes=IO_CHUNK,
     checked against a whole-file sha, so the two are mutually exclusive.
     `error` is the exception class raised on truncation or mismatch, so the
     caller keeps its own error type."""
+    for buf in read_checked_slabs(path, rec, expect_sha, slab_bytes,
+                                  start_record, error):
+        for i in range(0, len(buf), rec):
+            yield buf[i:i + rec]
+
+
+def read_checked_slabs(path, rec, expect_sha=None, slab_bytes=IO_CHUNK,
+                       start_record=0, error=RecordError):
+    """`read_slabs` with the sha256 of `read_fixed`: whole-record slabs,
+    and a mismatch raised after the last one, before the generator ends.
+
+    For a consumer that works on a slab at a time (by columns) and must
+    still prove it read the file the state describes. The check comes
+    when the walk runs PAST the last slab, so a caller that stops early
+    has verified nothing, exactly as with `read_fixed`."""
     if start_record and expect_sha is not None:
         raise ValueError("cannot verify a sha256 over a partial stream")
     digest = hashlib.sha256() if expect_sha is not None else None
     for buf in read_slabs(path, rec, slab_bytes, start_record, error):
         if digest is not None:
             digest.update(buf)
-        for i in range(0, len(buf), rec):
-            yield buf[i:i + rec]
+        yield buf
     if digest is not None and digest.hexdigest() != expect_sha:
         raise error(f"{path}: sha256 mismatch — file corrupted or not the "
                     "one the state describes")

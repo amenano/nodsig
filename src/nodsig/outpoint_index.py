@@ -158,7 +158,9 @@ BUILD = ONE GRAPH PASS + TWO SORTS, in five resumable phases
                   sorted runs → spender_of.bin + spend_extra.bin.
                   Not genstore.fuse: one source has an IMPLICIT key
                   and the gaps must be INVENTED, which a sift cannot
-                  do.
+                  do. Copied by slabs: only the slots an edge names,
+                  the markers and, on a rewind, the slots that may be
+                  above the cut are settled one by one.
     seal          stream every file once more: sha256 each, check the
                   arithmetic invariants, write manifest.json with the
                   canonical fingerprint. Doubles as the integrity
@@ -212,6 +214,7 @@ import hashlib
 import heapq
 import json
 import os
+import struct
 import sys
 import time
 from array import array
@@ -225,9 +228,12 @@ from nodsig.artifact import (WallClock, declared_parent,
                              seal_manifest, sha_and_ladder, verify_sealed)
 from nodsig.hashing import hash160, warn_if_slow_ripemd160
 from nodsig.genstore import GenStore, new_state_fields
+from nodsig.columns import (AtOrAbove, adjacent_differ, all_ff_rows,
+                            flags_or, positions)
 from nodsig.recio import (IO_CHUNK, atomic_json, budgeted_slab, checked_name,
                           read_json,
-                          durable_replace, read_fixed, sha_file)
+                          durable_replace, read_checked_slabs, read_fixed,
+                          sha_file)
 from nodsig.recsort import SortedFile, bisect_blob
 from nodsig.reuse_scan import SAT
 
@@ -725,7 +731,7 @@ def _read_extra(store, entry):
     return out
 
 
-def _fuse_spender_of(store, n_out, cut_tx=None):
+def _fuse_spender_of(store, n_out, cut_tx=None, slab_bytes=None):
     """Generation N+1 of spender_of.bin and spend_extra.bin, in ONE
     streaming pass over the output ordinals.
 
@@ -744,6 +750,22 @@ def _fuse_spender_of(store, n_out, cut_tx=None):
     generation is its own only source) and every spender at or above the
     cut is dropped. See the marker trap in the rewind, below.
 
+    THE WALK IS BY SLABS, NOT BY SLOT. An append changes about a million
+    slots out of billions, and a loop that visited every slot to copy it
+    was most of the cost of the phase (725 s of a one-day append on the
+    2026 chain; 36 s for a prototype of this road, measured on the same
+    files). So each slab of
+    the previous generation is copied whole, and only the slots that can
+    change are settled one by one: those an edge of the runs names, those
+    holding the marker (their spenders live in spend_extra), and on a
+    rewind those whose spender MAY be at or above the cut, found by
+    columns (`columns.AtOrAbove`). Every other slot keeps its bytes,
+    which is what the per-slot loop wrote for it too: one spender stays
+    itself, no spender stays UNSPENT. The settling rule is the old one,
+    word for word, and the suite pins the two roads to the same bytes on
+    random slots, markers and cuts, with slabs small enough to split
+    every case across a boundary. `slab_bytes` is there for those tests.
+
     append ≡ rebuild holds by construction — a rebuild has no previous
     generation, every edge arrives in the runs, the gaps fill with zero,
     and `noti` is SORTED before it is written, so both roads emit the
@@ -755,69 +777,194 @@ def _fuse_spender_of(store, n_out, cut_tx=None):
 
     todo = [] if cut_tx is not None else store.run_sources("spends")
     slab = budgeted_slab(len(todo) + 1)
+    if slab_bytes is not None:
+        slab = slab_bytes
+    piece_slots = max(1, slab // SPENDER_REC)
     edges = heapq.merge(*[store.read(p, SPEND_REC, sha, slab)
                           for p, sha in todo])
 
     n_old = old_slots["records"] if old_slots is not None else 0
-    slots = (store.read(store.path(old_slots["file"]), SPENDER_REC,
-                        old_slots["sha256"], slab)
-             if old_slots is not None else iter(()))
+    old_slabs = (read_checked_slabs(store.path(old_slots["file"]),
+                                    SPENDER_REC,
+                                    old_slots["sha256"],
+                                    piece_slots * SPENDER_REC,
+                                    error=OutpointError)
+                 if old_slots is not None else iter(()))
     extra = _read_extra(store, old_extra)
 
     gen = state["generation"] + 1
     slot_name = f"spender_of_g{gen:04d}.bin"
     extra_name = f"spend_extra_g{gen:04d}.bin"
     cut5 = None if cut_tx is None else cut_tx.to_bytes(ORD, "big")
+    above = None if cut5 is None else AtOrAbove(cut5)
 
+    def pieces():
+        """(first ordinal, slots) for [0, n_out): the previous
+        generation's slabs, cut at n_out, then zeros for the outputs it
+        never had.
+
+        The previous generation is walked to its END even on a rewind,
+        where the tail is the part being cut, read and discarded: its
+        digest is settled only when the reader runs past the last slab,
+        and a walk that stopped at n_out would let a flipped byte ride
+        into the new generation and be sealed there, the old file gone.
+        A digest is a promise about the whole file or nothing."""
+        base = 0
+        for chunk in old_slabs:
+            k = len(chunk) // SPENDER_REC
+            if base < n_out:
+                take = min(k, n_out - base)
+                yield base, bytearray(chunk[:take * SPENDER_REC])
+            base += k
+        if base != n_old:
+            raise OutpointError(
+                f"{slot_name}: the previous generation holds {base:,} "
+                f"slots, the state says {n_old:,} — corrupt state")
+        while base < n_out:
+            n = min(piece_slots, n_out - base)
+            yield base, bytearray(n * SPENDER_REC)
+            base += n
+
+    iter_edges = struct.Struct(f"{ORD}s{ORD}s").iter_unpack
     head = next(edges, None)
     marked = n_extra = 0
     slot_sha, extra_sha = hashlib.sha256(), hashlib.sha256()
     with open(store.path(slot_name), "wb") as sf, \
             open(store.path(extra_name), "wb") as ef:
-        sbuf, ebuf = bytearray(), bytearray()
-        for o in range(n_out):
-            o5 = o.to_bytes(ORD, "big")
-            known = []
-            if o < n_old:
-                v = next(slots)
+        ebuf = bytearray()
+        for base, buf in pieces():
+            n = len(buf) // SPENDER_REC
+
+            def raise_out_of_order(ordinal):
+                # The per-slot walk could never meet an edge below its
+                # position and refused it at the end; written by position
+                # it would land on a slot already settled. Refused here.
+                raise OutpointError(
+                    f"the spend runs name output ordinal {ordinal:,} "
+                    "out of order — corrupt runs")
+
+            def settle(i, new):
+                """The old per-slot rule, for slot `i` of this piece."""
+                nonlocal marked, n_extra
+                o = i * SPENDER_REC
+                v = bytes(buf[o:o + SPENDER_REC])
+                o5 = (base + i).to_bytes(ORD, "big")
                 if v == SLOT_MANY:
                     known = list(extra.get(o5, ()))
                 elif v != SLOT_UNSPENT:
                     known = [v]
-            while head is not None and head[:ORD] == o5:
-                known.append(head[ORD:])
-                head = next(edges, None)
-            if cut5 is not None:
-                known = [s for s in known if s < cut5]
+                else:
+                    known = []
+                known += new
+                if cut5 is not None:
+                    known = [s for s in known if s < cut5]
+                known.sort()
+                if not known:
+                    buf[o:o + SPENDER_REC] = SLOT_UNSPENT
+                elif len(known) == 1:
+                    buf[o:o + SPENDER_REC] = known[0]
+                else:
+                    buf[o:o + SPENDER_REC] = SLOT_MANY
+                    marked += 1
+                    for s in known:
+                        ebuf.extend(o5 + s)
+                        n_extra += 1
 
-            known.sort()
-            if not known:
-                sbuf += SLOT_UNSPENT
-            elif len(known) == 1:
-                sbuf += known[0]
+            # The slots no edge names but that may still change: the
+            # markers, and on a rewind every candidate at or above the
+            # cut (a superset: settling one that stays is harmless).
+            flags = all_ff_rows(buf, 0, SPENDER_REC, SPENDER_REC, n)
+            if above is not None:
+                flags = flags_or(flags, above.flags(buf, 0, SPENDER_REC, n))
+            special = list(positions(flags))
+            si, ns = 0, len(special)
+
+            # This piece's edges, gathered first: one comparison and one
+            # append each. (`head < end5` is `head[:ORD] < end5` without
+            # the slice: a 10-byte record that starts with end5 is
+            # greater than end5, and one that starts lower is lower.)
+            # (A `for` over the stream with a record carried to the next
+            # piece, not a `next()` per edge: on a rebuild there are
+            # billions of edges, and the call was most of their cost.)
+            end5 = (base + n).to_bytes(ORD, "big")
+            batch = []
+            if head is not None and head < end5:
+                gather = batch.append
+                gather(head)
+                head = None
+                for rec in edges:
+                    if rec < end5:
+                        gather(rec)
+                    else:
+                        head = rec
+                        break
+            m = len(batch)
+            blob = b"".join(batch) if m else b""
+
+            if m and not ns and adjacent_differ(
+                    blob, 0, ORD, SPEND_REC, m) == m - 1:
+                # The common case, and on a rebuild nearly every slot:
+                # no marker, no cut, one edge per output. The rule's
+                # answer for an unspent slot is its edge, written here
+                # without the general walk; a slot already spent goes
+                # through the rule (it becomes a marker).
+                last = -1
+                if base >= n_old:
+                    # A piece the previous generation never had (all of
+                    # them on a rebuild): every slot is unspent, so each
+                    # edge IS its slot. Placed in a list and joined once,
+                    # which is half the cost of writing into the slab.
+                    slots = [SLOT_UNSPENT] * n
+                    for o5, sp in iter_edges(blob):
+                        i = int.from_bytes(o5, "big") - base
+                        if i <= last:
+                            raise_out_of_order(base + i)
+                        last = i
+                        slots[i] = sp
+                    buf = b"".join(slots)     # only hashed and written
+                    del slots
+                else:
+                    for o5, sp in iter_edges(blob):
+                        i = int.from_bytes(o5, "big") - base
+                        if i <= last:
+                            raise_out_of_order(base + i)
+                        last = i
+                        o = i * SPENDER_REC
+                        if buf[o:o + SPENDER_REC] == SLOT_UNSPENT:
+                            buf[o:o + SPENDER_REC] = sp
+                        else:
+                            settle(i, [sp])
             else:
-                sbuf += SLOT_MANY
-                marked += 1
-                for s in known:
-                    ebuf += o5 + s
-                    n_extra += 1
-            if len(sbuf) >= IO_CHUNK:
-                slot_sha.update(sbuf)
-                sf.write(sbuf)
-                sbuf.clear()
-        slot_sha.update(sbuf)
-        sf.write(sbuf)
+                k, floor = 0, 0
+                while k < m:
+                    o5 = batch[k][:ORD]
+                    i = int.from_bytes(o5, "big") - base
+                    if i < floor:
+                        raise_out_of_order(base + i)
+                    floor = i + 1
+                    new = [batch[k][ORD:]]
+                    k += 1
+                    while k < m and batch[k][:ORD] == o5:
+                        new.append(batch[k][ORD:])
+                        k += 1
+                    while si < ns and special[si] < i:
+                        settle(special[si], [])
+                        si += 1
+                    if si < ns and special[si] == i:
+                        si += 1
+                    settle(i, new)
+            while si < ns:
+                settle(special[si], [])
+                si += 1
+
+            slot_sha.update(buf)
+            sf.write(buf)
+            if len(ebuf) >= IO_CHUNK:
+                extra_sha.update(ebuf)
+                ef.write(ebuf)
+                ebuf.clear()
         extra_sha.update(ebuf)
         ef.write(ebuf)
-
-    # The previous generation's digest is settled only when its reader
-    # runs past the last record: a loop that takes exactly n_old slots
-    # never does, and a flipped byte would ride into the new generation
-    # and be sealed there, the old file gone. Drain it. On a rewind the
-    # tail is the part being cut, read and discarded for the same
-    # reason: a digest is a promise about the whole file or nothing.
-    for _ in slots:
-        pass
 
     # An edge naming an output the index does not have is corruption,
     # not an anomaly to record: it would be a spend of something that

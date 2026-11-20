@@ -91,7 +91,7 @@ import sys
 from nodsig import kernel
 from nodsig.recio import (IO_CHUNK, atomic_json, budgeted_slab, checked_name,
                           preflight_space, durable_replace,
-                          read_fixed, read_slabs)
+                          read_checked_slabs, read_fixed, read_slabs)
 from nodsig.recsort import write_run
 
 # How many (dropped, kept) collision pairs merge_to_file keeps for a
@@ -829,6 +829,57 @@ def _records_of(blobs, rec):
         yield from _split(blob, rec)
 
 
+def _sift_by_slabs(source, sift_slab, out_path, rec, key_len, ladder_path,
+                   ladder_every, dedup, dedup_len, error):
+    """A fusion with ONE source (a generation this store wrote) and a
+    sift that works a slab at a time: each verified slab of the source
+    goes through `sift_slab`, which returns the records it keeps, in
+    order, rewritten or not, and what it returns is written whole, the
+    ladder sampled by position (`LadderWriter.add_blob`).
+
+    The k-way merge has nothing to do here (one source, already sorted),
+    and neither has the dedup rule: the source was written by a fusion
+    with that same rule, so it holds no two records with one dedup
+    prefix, and a sift does not change keys. An equal pair is therefore
+    corruption, and it is refused rather than resolved, because the
+    per-record road would have resolved it silently. The pairs are
+    still looked for, by columns (`_adjacent_equal`), across slab
+    boundaries too; under dedup=None they are counted and kept, as the
+    per-record road does. What is written, sampled and counted is that
+    road's answer, which the suite pins.
+
+    Returns (records, sha256, ladder_sha256, dup_count)."""
+    if dedup_len is None:
+        dedup_len = key_len
+    dedup_len = min(dedup_len, rec)
+    writer = LadderWriter(out_path, rec, key_len, ladder_path, ladder_every)
+    dups = 0
+    prev = None
+    if source is not None:
+        path, sha = source
+        for slab in read_checked_slabs(path, rec, sha, IO_CHUNK,
+                                       error=error):
+            out = sift_slab(slab)
+            n = len(out) // rec
+            if n * rec != len(out):
+                raise ValueError("a slab sift returned a partial record")
+            if not n:
+                continue
+            pairs = _adjacent_equal(out, 0, n, rec, dedup_len)
+            if prev is not None and out[:dedup_len] == prev:
+                pairs += 1
+            if pairs and (dedup is not None):
+                raise error(
+                    f"{path}: {pairs} pair(s) of records share their key "
+                    "in a generation its own fusion deduplicated — "
+                    "corrupt; rebuild it")
+            dups += pairs
+            prev = bytes(out[(n - 1) * rec:(n - 1) * rec + dedup_len])
+            writer.add_blob(out, n)
+    records, sha, ladder_sha = writer.close()
+    return records, sha, ladder_sha, dups
+
+
 def _sifted(source, sift):
     """A record stream with the sift applied: a record it answers None
     for is dropped, anything else is emitted in its place.
@@ -935,7 +986,7 @@ class GenStore:
     # -- fusion -------------------------------------------------------
 
     def fuse(self, logical, spec, category, dedup, dedup_len=None,
-             sift=None, dup_log=None):
+             sift=None, dup_log=None, sift_slab=None):
         """One fusion: previous generation (if any) + this category's
         runs → generation N+1 of the merged file, ladder sampled on the
         way. `spec` = (record width, key length, ladder step) is the
@@ -953,7 +1004,13 @@ class GenStore:
         the ladder, the generation numbering and the commit order stay
         this one implementation. A sift MUST NOT change a record's key
         or its order — removing records from a sorted file leaves it
-        sorted, rewriting one past its neighbour does not."""
+        sorted, rewriting one past its neighbour does not.
+
+        `sift_slab` (slab → whole records) is the same contract a SLAB
+        at a time, for a sift that can judge a slab by columns instead
+        of calling Python per record (`_sift_by_slabs`). It reads the
+        current generation and nothing else: a fusion with runs, or
+        with a per-record `sift` beside it, is refused."""
         needed = sum(os.path.getsize(p) for p in self.run_paths(category))
         current = self.state["files"].get(logical)
         if current is not None:
@@ -978,6 +1035,17 @@ class GenStore:
         # (see merge_to_file). Not when a sift is in play: a sift may
         # rewrite or drop any record, which is exactly what a stretch
         # moved whole cannot express, so a rewind keeps the plain road.
+        if sift_slab is not None:
+            if sift is not None or len(todo) != (old is not None):
+                raise ValueError("sift_slab reads the current generation "
+                                 "alone: no runs, no per-record sift")
+            records, sha, lad_sha, dups = _sift_by_slabs(
+                todo[0] if todo else None, sift_slab,
+                self.path(out_name), rec, key_len, self.path(lad_name),
+                every, dedup, dedup_len, self.error)
+            return self._fused(logical, category, old, gen, out_name,
+                               lad_name, every, records, sha, lad_sha,
+                               dups)
         base = None
         sources, cursors = [], ()
         if sift is not None:
@@ -995,7 +1063,13 @@ class GenStore:
             sources, self.path(out_name), rec, key_len,
             self.path(lad_name), every, dedup, dedup_len,
             dup_log=dup_log, base=base, cursors=cursors)
+        return self._fused(logical, category, old, gen, out_name, lad_name,
+                           every, records, sha, lad_sha, dups)
 
+    def _fused(self, logical, category, old, gen, out_name, lad_name,
+               every, records, sha, lad_sha, dups):
+        """The state of a fusion just written, and what to delete once
+        the caller has committed it."""
         delete = ([self.path(old["file"]),
                    self.path(self.state["caches"][logical]["file"])]
                   if old is not None else [])

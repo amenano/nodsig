@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""
+test_blockwise_equivalence.py — the roads that walk a file by slabs and
+columns write and count exactly what the per-record loops they replaced
+wrote and counted.
+
+Four loops of pure Python over whole files made most of the cost of a
+one-day append of the index and the derivatives, and of their rewind:
+
+  - the fusion of the spender array (`outpoint_index._fuse_spender_of`),
+    which copied billions of slots one by one to change a million;
+  - the derivatives' re-read of that array (`derivatives._phase_scan`),
+    which stepped over every slot to find the edges of one cycle;
+  - the derivatives' seal, which read every history row and every fee
+    to add up four numbers;
+  - the derivatives' rewind, which sifted every history row through a
+    Python function to drop a few and reset a few more.
+
+Each was replaced by a road that copies whole slabs and settles only
+the records that can change, found by columns (`columns.py`). What this
+file asserts is never "faster": it is the same bytes, the same digests
+and the same counts, against REFERENCES written the old way inside this
+file, on random records shaped like the chain's (unspent slots, markers
+of more than one spender, spenders on both sides of a cut, rows of one
+lock spread over a slab boundary), with slabs small enough that every
+case falls across a boundary somewhere. A reference that imported the
+code under test would compare that code with itself.
+
+The end-to-end side (append ≡ rebuild, rewind ≡ build, the golden
+fingerprints) is pinned by the suites of the two artifacts, which run
+the new roads on synthetic chains.
+"""
+
+import hashlib
+import heapq
+import os
+import random
+import shutil
+import tempfile
+
+import pytest
+
+from nodsig import columns as co
+from nodsig import outpoint_index as oi
+from nodsig.genstore import GenStore
+from nodsig.recio import budgeted_slab, read_checked_slabs, read_fixed
+
+ORD = oi.ORD
+MANY = oi.SLOT_MANY
+UNSPENT = oi.SLOT_UNSPENT
+
+
+@pytest.fixture
+def tmp():
+    d = tempfile.mkdtemp(prefix="nodsig-blockwise-")
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def o5(n):
+    return n.to_bytes(ORD, "big")
+
+
+# ---------------------------------------------------------------------------
+# columns.py against the obvious loops
+# ---------------------------------------------------------------------------
+
+def _random_fields(rnd, n, width, near):
+    """n big-endian fields, many of them near `near` (equal, one above,
+    one below, sharing leading bytes), some zero, some all 0xFF."""
+    out = []
+    for _ in range(n):
+        k = rnd.randrange(8)
+        if k == 0:
+            v = 0
+        elif k == 1:
+            v = (1 << (8 * width)) - 1
+        elif k in (2, 3):
+            v = max(0, min((1 << (8 * width)) - 1,
+                           near + rnd.randrange(-3, 4)))
+        elif k == 4:
+            v = max(0, min((1 << (8 * width)) - 1,
+                           near + rnd.randrange(-300, 300)))
+        else:
+            v = rnd.randrange(1 << (8 * rnd.randrange(1, width + 1)))
+        out.append(v.to_bytes(width, "big"))
+    return out
+
+
+def test_columns_answer_what_the_loops_answer():
+    rnd = random.Random(20261120)
+    for trial in range(400):
+        width = rnd.choice((1, 2, 5, 7))
+        pre, post = rnd.randrange(3), rnd.randrange(3)
+        rec = pre + width + post
+        n = rnd.randrange(1, 60)
+        near = rnd.randrange(1 << (8 * width))
+        if rnd.random() < 0.3:
+            near = rnd.randrange(min(300, 1 << (8 * width)))  # small
+        fields = _random_fields(rnd, n, width, near)
+        rows = [rnd.randbytes(pre) + f + rnd.randbytes(post)
+                for f in fields]
+        slab = b"".join(rows)
+        if trial % 2:
+            slab = bytearray(slab)
+
+        nz = co.nonzero_rows(slab, pre, width, rec, n)
+        assert list(nz) == [1 if any(f) else 0 for f in fields]
+        ff = co.all_ff_rows(slab, pre, width, rec, n)
+        assert list(ff) == [1 if f == b"\xff" * width else 0
+                            for f in fields]
+        assert list(co.positions(nz)) == [i for i, f in enumerate(fields)
+                                          if any(f)]
+
+        t = near.to_bytes(width, "big")
+        cand = co.AtOrAbove(t).flags(slab, pre, rec, n)
+        for i, f in enumerate(fields):
+            if f >= t:
+                assert cand[i] == 1, (trial, i, f, t)   # a superset
+
+        assert co.field_sum(slab, pre, width, rec, n) == sum(
+            int.from_bytes(f, "big") for f in fields)
+        chosen = [rnd.random() < 0.5 for _ in fields]
+        mask = co.mask_of(bytes(1 if c else 0 for c in chosen))
+        assert co.field_sum(slab, pre, width, rec, n, mask) == sum(
+            int.from_bytes(f, "big") for f, c in zip(fields, chosen) if c)
+
+        keys = [rnd.choice((b"a", b"b")) * width for _ in range(n)]
+        kslab = b"".join(rnd.randbytes(pre) + k + rnd.randbytes(post)
+                         for k in keys)
+        assert co.adjacent_differ(kslab, pre, width, rec, n) == sum(
+            1 for i in range(1, n) if keys[i] != keys[i - 1])
+
+
+# ---------------------------------------------------------------------------
+# the fusion of the spender array
+# ---------------------------------------------------------------------------
+
+def _reference_fuse_spender_of(store, n_out, cut_tx=None):
+    """outpoint_index._fuse_spender_of as it was written before the
+    slab road (v3.4.5), slot by slot."""
+    state = store.state
+    old_slots = state["files"].get("spender_of")
+    old_extra = state["files"].get("spend_extra")
+
+    todo = [] if cut_tx is not None else store.run_sources("spends")
+    slab = budgeted_slab(len(todo) + 1)
+    edges = heapq.merge(*[store.read(p, oi.SPEND_REC, sha, slab)
+                          for p, sha in todo])
+
+    n_old = old_slots["records"] if old_slots is not None else 0
+    slots = (store.read(store.path(old_slots["file"]), oi.SPENDER_REC,
+                        old_slots["sha256"], slab)
+             if old_slots is not None else iter(()))
+    extra = oi._read_extra(store, old_extra)
+
+    gen = state["generation"] + 1
+    slot_name = f"spender_of_g{gen:04d}.bin"
+    extra_name = f"spend_extra_g{gen:04d}.bin"
+    cut5 = None if cut_tx is None else cut_tx.to_bytes(ORD, "big")
+
+    head = next(edges, None)
+    marked = n_extra = 0
+    slot_sha, extra_sha = hashlib.sha256(), hashlib.sha256()
+    with open(store.path(slot_name), "wb") as sf, \
+            open(store.path(extra_name), "wb") as ef:
+        sbuf, ebuf = bytearray(), bytearray()
+        for o in range(n_out):
+            o5_ = o.to_bytes(ORD, "big")
+            known = []
+            if o < n_old:
+                v = next(slots)
+                if v == MANY:
+                    known = list(extra.get(o5_, ()))
+                elif v != UNSPENT:
+                    known = [v]
+            while head is not None and head[:ORD] == o5_:
+                known.append(head[ORD:])
+                head = next(edges, None)
+            if cut5 is not None:
+                known = [s for s in known if s < cut5]
+
+            known.sort()
+            if not known:
+                sbuf += UNSPENT
+            elif len(known) == 1:
+                sbuf += known[0]
+            else:
+                sbuf += MANY
+                marked += 1
+                for s in known:
+                    ebuf += o5_ + s
+                    n_extra += 1
+        slot_sha.update(sbuf)
+        sf.write(sbuf)
+        extra_sha.update(ebuf)
+        ef.write(ebuf)
+    for _ in slots:
+        pass
+    if head is not None:
+        raise oi.OutpointError("a spend names an output past the index")
+
+    delete = []
+    for logical in ("spender_of", "spend_extra"):
+        old = state["files"].get(logical)
+        if old is not None:
+            delete.append(store.path(old["file"]))
+    delete += [] if cut_tx is not None else store.run_paths("spends")
+    state["files"]["spender_of"] = {
+        "file": slot_name, "records": n_out,
+        "sha256": slot_sha.hexdigest()}
+    state["files"]["spend_extra"] = {
+        "file": extra_name, "records": n_extra,
+        "sha256": extra_sha.hexdigest()}
+    if cut_tx is None:
+        state["runs"] = [r for r in state["runs"]
+                         if r["category"] != "spends"]
+    state["generation"] = gen
+    return marked, delete
+
+
+def _spender(rnd, cut):
+    """A spender ordinal: near the cut, small, or anywhere."""
+    k = rnd.randrange(4)
+    if k == 0:
+        return max(1, cut + rnd.randrange(-3, 4))
+    if k == 1:
+        return rnd.randrange(1, 400)
+    return rnd.randrange(1, (1 << 40) - 1)
+
+
+def _spender_world(rnd, rewind):
+    """(n_old, n_out, cut, old slots, extra records, runs): a previous
+    generation with unspent slots, single spenders and markers (with
+    their spenders in spend_extra, and once in a while a marker whose
+    spenders are missing), plus runs of new edges that land on unspent
+    slots, on spent ones and on markers, several on one output."""
+    n_old = rnd.randrange(0, 120)
+    if rewind:
+        n_out = rnd.randrange(0, n_old + 1)
+    else:
+        n_out = n_old + rnd.randrange(0, 40)
+    cut = rnd.choice((rnd.randrange(1, 400), rnd.randrange(1, 1 << 40)))
+    slots, extra = [], []
+    for o in range(n_old):
+        k = rnd.randrange(10)
+        if k < 4:
+            slots.append(UNSPENT)
+        elif k < 9:
+            slots.append(o5(_spender(rnd, cut)))
+        else:
+            slots.append(MANY)
+            if rnd.random() < 0.9:
+                for s in sorted({_spender(rnd, cut)
+                                 for _ in range(rnd.randrange(2, 4))}):
+                    extra.append(o5(o) + o5(s))
+    runs = []
+    if not rewind:
+        for _ in range(rnd.randrange(0, 4)):
+            run = []
+            for _ in range(rnd.randrange(0, 30)):
+                if not n_out:
+                    break
+                o = rnd.randrange(n_out)
+                run.append(o5(o) + o5(_spender(rnd, cut)))
+            runs.append(run)
+    extra.sort()
+    return n_old, n_out, cut, slots, extra, runs
+
+
+def _spender_store(d, world):
+    n_old, n_out, cut, slots, extra, runs = world
+    os.makedirs(d, exist_ok=True)
+    state = {"runs": [], "files": {}, "caches": {}, "generation": 3}
+    store = GenStore(d, state, label="index", error=oi.OutpointError)
+    if n_old or slots:
+        blob = b"".join(slots)
+        with open(store.path("spender_of_g0003.bin"), "wb") as f:
+            f.write(blob)
+        state["files"]["spender_of"] = {
+            "file": "spender_of_g0003.bin", "records": n_old,
+            "sha256": hashlib.sha256(blob).hexdigest()}
+        eblob = b"".join(extra)
+        with open(store.path("spend_extra_g0003.bin"), "wb") as f:
+            f.write(eblob)
+        state["files"]["spend_extra"] = {
+            "file": "spend_extra_g0003.bin", "records": len(extra),
+            "sha256": hashlib.sha256(eblob).hexdigest()}
+    store.make_runs_dir()
+    for i, run in enumerate(runs):
+        if run:
+            store.write_run(f"run_{i:06d}_spends.bin", "spends", list(run))
+    return store
+
+
+def _outcome(store, got):
+    marked, delete = got
+    st = store.state
+    out = {"marked": marked,
+           "delete": sorted(os.path.relpath(p, store.dir) for p in delete),
+           "files": st["files"], "runs": st["runs"],
+           "generation": st["generation"]}
+    for logical in ("spender_of", "spend_extra"):
+        with open(store.path(st["files"][logical]["file"]), "rb") as f:
+            out[logical + "_bytes"] = f.read()
+    return out
+
+
+@pytest.mark.parametrize("rewind", [False, True])
+def test_the_spender_fusion_writes_what_the_slot_loop_wrote(tmp, rewind):
+    rnd = random.Random(7 + rewind)
+    for trial in range(300):
+        world = _spender_world(rnd, rewind)
+        cut = world[2] if rewind else None
+        a = _spender_store(os.path.join(tmp, f"a{trial}"), world)
+        b = _spender_store(os.path.join(tmp, f"b{trial}"), world)
+        want = _outcome(a, _reference_fuse_spender_of(a, world[1], cut))
+        slab = oi.SPENDER_REC * rnd.randrange(1, 23)
+        got = _outcome(b, oi._fuse_spender_of(b, world[1], cut,
+                                              slab_bytes=slab))
+        assert got == want, (trial, rewind, slab)
+
+
+def test_the_spender_fusion_still_proves_the_previous_generation(tmp):
+    """The old file is read to its end on a rewind too: a flipped byte
+    in the part being cut is still a refusal, not a new generation."""
+    rnd = random.Random(11)
+    world = None
+    while world is None or world[0] < 10 or world[1] > world[0] - 5:
+        world = _spender_world(rnd, rewind=True)
+    store = _spender_store(tmp, world)
+    path = store.path(store.state["files"]["spender_of"]["file"])
+    with open(path, "r+b") as f:
+        f.seek(os.path.getsize(path) - 1)
+        last = f.read(1)
+        f.seek(-1, os.SEEK_CUR)
+        f.write(bytes([last[0] ^ 1]))
+    with pytest.raises(oi.OutpointError, match="sha256 mismatch"):
+        oi._fuse_spender_of(store, world[1], world[2],
+                            slab_bytes=oi.SPENDER_REC * 3)
+
+
+def test_the_spender_fusion_refuses_runs_out_of_order(tmp):
+    """The slot loop could never meet an edge below its position and
+    refused it at the end; by position it would land on a slot already
+    written, so the slab road refuses it where it sees it."""
+    world = (0, 20, 5, [], [],
+             [[o5(9) + o5(3), o5(4) + o5(2)]])         # 9 then 4
+    store = _spender_store(tmp, world)
+    store.make_runs_dir()
+    name = "run_000009_spends.bin"
+    blob = b"".join(world[5][0])                       # NOT sorted
+    with open(store.run_path(name), "wb") as f:
+        f.write(blob)
+    store.state["runs"] = [{"name": name, "category": "spends",
+                            "records": 2,
+                            "sha256": hashlib.sha256(blob).hexdigest(),
+                            "bytes": len(blob)}]
+    with pytest.raises(oi.OutpointError, match="out of order"):
+        oi._fuse_spender_of(store, 20, slab_bytes=oi.SPENDER_REC * 100)
+
+
+def test_checked_slabs_are_the_records_of_read_fixed(tmp):
+    rnd = random.Random(3)
+    path = os.path.join(tmp, "f.bin")
+    for rec in (1, 5, 7, 37):
+        blob = rnd.randbytes(rec * rnd.randrange(0, 50))
+        with open(path, "wb") as f:
+            f.write(blob)
+        sha = hashlib.sha256(blob).hexdigest()
+        slabs = list(read_checked_slabs(path, rec, sha, rec * 4))
+        assert b"".join(slabs) == blob
+        assert all(len(s) % rec == 0 for s in slabs)
+        assert b"".join(read_fixed(path, rec, sha, rec * 4)) == blob
+        if blob:
+            with pytest.raises(RuntimeError, match="sha256 mismatch"):
+                list(read_checked_slabs(path, rec, "0" * 64, rec * 4))
+
+
+# ---------------------------------------------------------------------------
+# the derivatives: the re-read of the spender array
+# ---------------------------------------------------------------------------
+
+from nodsig import derivatives as dv                      # noqa: E402
+
+HIST = dv.HIST_REC
+
+
+def _reference_owned(slots, start, cycle_base5):
+    """derivatives._phase_scan's next_spend as it was (v3.4.5): one step
+    per slot from the cursor, the marker refused where it stands. Gives
+    the (ordinal, slot) it stopped at, then the final cursor."""
+    out, pos = [], start
+    for slot in slots[start:]:
+        if slot == MANY:
+            out.append((pos, "refused"))
+            return out
+        if slot != UNSPENT and slot >= cycle_base5:
+            out.append((pos, slot))
+        pos += 1
+    out.append((pos, None))
+    return out
+
+
+class _FakeIndex:
+    def __init__(self, d, blob):
+        self.dir = d
+        with open(os.path.join(d, "spender_of_g0001.bin"), "wb") as f:
+            f.write(blob)
+        self.build = {"files": {"spender_of": {
+            "file": "spender_of_g0001.bin",
+            "sha256": hashlib.sha256(blob).hexdigest()}}}
+
+
+def test_the_cycle_finds_the_edges_the_slot_loop_found(tmp):
+    rnd = random.Random(17)
+    for trial in range(300):
+        cut = rnd.choice((0, rnd.randrange(1, 400),
+                          rnd.randrange(1, 1 << 40)))
+        n = rnd.randrange(0, 120)
+        slots = []
+        for _ in range(n):
+            k = rnd.randrange(10)
+            slots.append(UNSPENT if k < 4 else MANY if k == 9 and
+                         rnd.random() < 0.2 else o5(_spender(rnd, cut)))
+        start = rnd.randrange(0, n + 1)
+        d = os.path.join(tmp, str(trial))
+        os.makedirs(d)
+        index = _FakeIndex(d, b"".join(slots))
+        want = _reference_owned(slots, start, o5(cut))
+        got = []
+        for pos, slot in dv._owned_slots(index, start, o5(cut),
+                                         slab_bytes=5 * rnd.randrange(1, 9)):
+            if slot == MANY:
+                got.append((pos, "refused"))
+                break
+            got.append((pos, slot))
+        assert got == want, (trial, cut, start)
+
+
+def test_the_cycle_still_proves_the_spender_array(tmp):
+    blob = b"".join(o5(v) for v in (0, 7, 0, 9, 3))
+    index = _FakeIndex(tmp, blob)
+    index.build["files"]["spender_of"]["sha256"] = "0" * 64
+    with pytest.raises(oi.OutpointError, match="sha256 mismatch"):
+        list(dv._owned_slots(index, 0, o5(5), slab_bytes=10))
+    # A resumed walk cannot be checked and is not: the seal closes it.
+    assert list(dv._owned_slots(index, 1, o5(5), slab_bytes=10)) == [
+        (1, o5(7)), (3, o5(9)), (5, None)]
+
+
+# ---------------------------------------------------------------------------
+# the derivatives: the seal's totals
+# ---------------------------------------------------------------------------
+
+def _history_rows(rnd, n, cut_out=None, cut_tx=None):
+    """Sorted history rows: a few locks with runs of rows long enough to
+    cross small slabs, unspent and spent rows, values up to 2^56-1,
+    spenders and outputs on both sides of the cuts."""
+    locks = sorted({rnd.choice((b"\x00" * 20, b"\xff" * 20,
+                                rnd.randbytes(20), rnd.randbytes(1) * 20))
+                    for _ in range(rnd.randrange(1, 6))})
+    rows = set()
+    for _ in range(n):
+        lock = rnd.choice(locks)
+        if cut_out is not None and rnd.random() < 0.5:
+            out = max(0, cut_out + rnd.randrange(-4, 5))
+        else:
+            out = rnd.randrange(1 << rnd.choice((8, 16, 40)))
+        k = rnd.randrange(4)
+        if k == 0:
+            sp = 0
+        elif cut_tx is not None and k == 1:
+            sp = max(1, cut_tx + rnd.randrange(-4, 5))
+        else:
+            sp = rnd.randrange(1, (1 << 40) - 1)
+        val = rnd.choice((0, 1, 546, rnd.randrange(1 << 56), (1 << 56) - 1))
+        rows.add((lock, out, sp, val))
+    # one row per (lock, out): what a deduplicating fusion leaves
+    uniq = {}
+    for lock, out, sp, val in sorted(rows):
+        uniq[(lock, out)] = (sp, val)
+    return [lock + o5(out) + o5(sp) + val.to_bytes(7, "big")
+            for (lock, out), (sp, val) in sorted(uniq.items())]
+
+
+def _reference_history_totals(rows):
+    locks = spent_rows = spent_sats = 0
+    prev = None
+    for rec in rows:
+        if rec[:dv.HIST_KEY] != prev:
+            locks += 1
+            prev = rec[:dv.HIST_KEY]
+        if rec[25:30] != UNSPENT:
+            spent_rows += 1
+            spent_sats += int.from_bytes(rec[dv.HIST_VAL:], "big")
+    return locks, spent_rows, spent_sats
+
+
+def test_the_seal_counts_what_the_row_loop_counted(tmp):
+    rnd = random.Random(29)
+    path = os.path.join(tmp, "h.bin")
+    for trial in range(300):
+        rows = _history_rows(rnd, rnd.randrange(0, 80))
+        blob = b"".join(rows)
+        with open(path, "wb") as f:
+            f.write(blob)
+        got = dv._history_totals(path, hashlib.sha256(blob).hexdigest(),
+                                 slab_bytes=HIST * rnd.randrange(1, 9))
+        assert got == _reference_history_totals(rows), trial
+
+        fees = [rnd.choice((0, 1, rnd.randrange(1 << 56), (1 << 56) - 1))
+                for _ in range(rnd.randrange(0, 50))]
+        fblob = b"".join(v.to_bytes(dv.FEE_REC, "big") for v in fees)
+        with open(path, "wb") as f:
+            f.write(fblob)
+        digest, total = dv._fee_total(path, dv.FEE_REC * rnd.randrange(1, 9))
+        assert (digest.hexdigest(), total) == (
+            hashlib.sha256(fblob).hexdigest(), sum(fees)), trial
+
+
+def test_the_seal_still_proves_the_history(tmp):
+    rows = _history_rows(random.Random(2), 30)
+    path = os.path.join(tmp, "h.bin")
+    with open(path, "wb") as f:
+        f.write(b"".join(rows))
+    with pytest.raises(oi.OutpointError, match="sha256 mismatch"):
+        dv._history_totals(path, "0" * 64, slab_bytes=HIST * 4)
+
+
+# ---------------------------------------------------------------------------
+# the derivatives: the rewind of history
+# ---------------------------------------------------------------------------
+
+def _reference_rewind_sift(n_out_cut, n_tx_cut):
+    """derivatives.run_rewind's per-row sift as it was (v3.4.5)."""
+    out_cut = n_out_cut.to_bytes(ORD, "big")
+    tx_cut = n_tx_cut.to_bytes(ORD, "big")
+    spent = [0]
+
+    def sift(rec):
+        if rec[dv.HIST_KEY:dv.HIST_DEDUP] >= out_cut:
+            return None
+        if rec[dv.HIST_DEDUP:dv.HIST_DEDUP + ORD] >= tx_cut:
+            rec = rec[:dv.HIST_DEDUP] + UNSPENT + rec[30:]
+        elif rec[dv.HIST_DEDUP:dv.HIST_DEDUP + ORD] != UNSPENT:
+            spent[0] += int.from_bytes(rec[dv.HIST_VAL:], "big")
+        return bytes(rec)
+    return sift, spent
+
+
+def _history_store(d, rows):
+    os.makedirs(d, exist_ok=True)
+    state = {"runs": [], "files": {}, "caches": {}, "generation": 5}
+    store = GenStore(d, state, label="derived", error=oi.OutpointError)
+    blob = b"".join(rows)
+    with open(store.path("history_g0005.bin"), "wb") as f:
+        f.write(blob)
+    with open(store.path("history_g0005.lad"), "wb") as f:
+        f.write(b"")
+    state["files"]["history"] = {"file": "history_g0005.bin",
+                                 "records": len(rows),
+                                 "sha256": hashlib.sha256(blob).hexdigest()}
+    state["caches"]["history"] = {"file": "history_g0005.lad",
+                                  "every": 3, "sha256": "x"}
+    return store
+
+
+def _fused_outcome(store, got):
+    dups, delete = got
+    st = store.state
+    out = {"dups": dups, "files": st["files"], "caches": st["caches"],
+           "generation": st["generation"],
+           "delete": sorted(os.path.relpath(p, store.dir) for p in delete)}
+    for what in ("files", "caches"):
+        with open(store.path(st[what]["history"]["file"]), "rb") as f:
+            out[what + "_bytes"] = f.read()
+    return out
+
+
+def test_the_rewind_writes_what_the_row_sift_wrote(tmp, monkeypatch):
+    from nodsig import genstore
+    rnd = random.Random(31)
+    for trial in range(300):
+        cut_out = rnd.choice((rnd.randrange(1, 300),
+                              rnd.randrange(1, 1 << 40)))
+        cut_tx = rnd.choice((rnd.randrange(1, 300),
+                             rnd.randrange(1, 1 << 40)))
+        rows = _history_rows(rnd, rnd.randrange(0, 80), cut_out, cut_tx)
+        spec = (HIST, dv.HIST_KEY, rnd.randrange(1, 5))
+        a = _history_store(os.path.join(tmp, f"a{trial}"), rows)
+        b = _history_store(os.path.join(tmp, f"b{trial}"), rows)
+        sift, want_spent = _reference_rewind_sift(cut_out, cut_tx)
+        want = _fused_outcome(a, a.fuse("history", spec, "history",
+                                        dedup="last",
+                                        dedup_len=dv.HIST_DEDUP, sift=sift))
+        monkeypatch.setattr(genstore, "IO_CHUNK", HIST * rnd.randrange(1, 9))
+        sift_slab, got_spent = dv._history_rewind_sift(cut_out, cut_tx)
+        got = _fused_outcome(b, b.fuse("history", spec, "history",
+                                       dedup="last",
+                                       dedup_len=dv.HIST_DEDUP,
+                                       sift_slab=sift_slab))
+        monkeypatch.undo()
+        assert got == want, trial
+        assert got_spent == want_spent, trial
+
+
+def test_a_slab_sift_refuses_what_its_road_cannot_say(tmp):
+    rows = _history_rows(random.Random(5), 20)
+    spec = (HIST, dv.HIST_KEY, 4)
+    keep = lambda slab: slab                                 # noqa: E731
+    store = _history_store(os.path.join(tmp, "a"), rows)
+    store.make_runs_dir()
+    store.write_run("run_000001_history.bin", "history", [rows[0]])
+    with pytest.raises(ValueError, match="no runs"):
+        store.fuse("history", spec, "history", dedup="last",
+                   dedup_len=dv.HIST_DEDUP, sift_slab=keep)
+    # Two rows with one (lock, out) in a deduplicated generation is
+    # corruption: the per-record road would drop one in silence.
+    from nodsig import genstore
+    twin = rows[:5] + [rows[4]] + rows[5:]
+    for slab_rows in (64, 5):              # inside a slab, then across two
+        store = _history_store(os.path.join(tmp, f"b{slab_rows}"), twin)
+        old = genstore.IO_CHUNK
+        genstore.IO_CHUNK = HIST * slab_rows
+        try:
+            with pytest.raises(oi.OutpointError, match="share their key"):
+                store.fuse("history", spec, "history", dedup="last",
+                           dedup_len=dv.HIST_DEDUP, sift_slab=keep)
+        finally:
+            genstore.IO_CHUNK = old

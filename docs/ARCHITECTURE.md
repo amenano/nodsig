@@ -179,6 +179,12 @@ something else. An audit finds what it looks for; a test looks every time.
    length, ladder step)`; the index and the derivatives each own an
    instance. It is a *component*, not a base class: the derivatives are not
    a kind of index, they only grow the same way.
+8. **`columns`** — questions asked of a slab of fixed-width records a byte
+   column at a time: which rows have a field that is not zero, or all 0xFF,
+   or possibly at or above a value (a superset, settled by the caller), and
+   the sum of a field over chosen rows by bit planes. Standard library only,
+   slabs in and integers out; it is what lets the phases below copy a file
+   by slabs and touch only the records that change.
 
 **Deliberately not merged, or pending:**
 
@@ -248,8 +254,9 @@ takes the previous generation as a CURSOR and, whenever its next stretch is
 entirely below the next pending record of the runs, settles that stretch in one
 piece: the bytes move once, the ladder is sampled by arithmetic, and the
 duplicate count is taken a column at a time rather than a record at a time. The
-boundaries keep the per-record path, and so does a rewind, whose sift may drop
-or rewrite any record. It is the same loop and the same rules either way, which
+boundaries keep the per-record path, and so does a rewind through a per-record
+sift, which may drop or rewrite any record (the derivatives' rewind of
+`history` no longer is one: see the next paragraph). It is the same loop and the same rules either way, which
 is what the suite asserts: same bytes, same ladder, same duplicate count and
 same duplicate log as the plain walk, against a reference written the obvious
 way. Measured on synthetic files with the four real shapes: **3.4×–11× on an
@@ -258,6 +265,24 @@ runs are as large as the base: the stretch has to be worth measuring before the
 fusion tries, or the search costs more than the walk it replaces. The plain road
 (a first build, which has no previous generation) pays **2–5% more** for the
 dispatch that chooses between the two.
+
+**Step (2), done for the loops over whole files.** Measured on a one-day
+append of the 2026 chain, 73% of the time of the index and the derivatives was
+three loops of Python over whole files that change, or count, a handful of
+their records: the fusion of `spender_of.bin` (725 s), the derivatives' re-read
+of it to find one cycle's edges (241 s of a 269 s phase), and the derivatives'
+seal (743 s, of which 620–690 s the statistics of `history` and 97 s the sum of
+`fees`). A fourth was in the rewind: the per-row sift of `history` (1,589 s).
+Each now walks its file by slabs and asks its questions of byte columns
+(`columns`): the slabs are copied, hashed or summed whole, and only the records
+a column test singles out are looked at one by one. Prototypes of these roads,
+measured on the same files, took 36, 25, 310, 22 and 421 s. Nothing moves in the
+formats: the bytes, digests and counts are the loops' own, which the suite pins
+against references written the old way, on random records with slabs small
+enough that every case falls across a boundary. A first build, where nearly
+every slot of the spender array receives an edge, writes it at the old loop's
+speed (parity on synthetic files), not faster: the work there is the edges
+themselves.
 
 **Step (2), done for the parser, and step (1) is why it looks like this.**
 `blockparse` runs over every input ever confirmed, so a microsecond an input

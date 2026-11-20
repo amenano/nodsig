@@ -182,9 +182,12 @@ from nodsig.artifact import (WallClock, declared_parent,
 from nodsig.genstore import GenStore, new_state_fields
 from nodsig.outpoint_index import ORD, OutpointError
 from nodsig.hashing import hash160
+from nodsig.columns import (AtOrAbove, adjacent_differ, field_sum,
+                            flags_and, mask_of, nonzero_rows, positions)
 from nodsig.recio import (IO_CHUNK, atomic_json, budgeted_slab, checked_name,
                           read_json, sha_file,
-                          durable_replace, read_fixed, read_slabs)
+                          durable_replace, read_checked_slabs, read_fixed,
+                          read_slabs)
 from nodsig.recsort import SortedFile
 from nodsig.reuse_scan import SAT
 
@@ -331,6 +334,48 @@ def _index_stream(index, logical, rec, start):
                       start_record=start, error=OutpointError)
 
 
+def _owned_slots(index, start, cycle_base5, slab_bytes=IO_CHUNK):
+    """The slots of spender_of.bin from `start` on that a scan cycle
+    must stop at, as (ordinal, slot), then (slot count, None) once.
+
+    A cycle owns the edges whose SPENDER is one of its own transactions
+    (at or above `cycle_base5`); the marker of an output with more than
+    one spender is all 0xFF, so it is always among them, and the caller
+    refuses it where it stands. Every other slot is stepped over.
+
+    The stepping over was a loop of Python per slot: on the 2026 chain,
+    3.8 billion slots re-read to find the ~1.1 million edges of one day
+    (241 s of an append; 25 s for a prototype of this road, measured on
+    the same file). Here a
+    slab is judged by columns: non-zero AND possibly at or above the
+    cycle's first transaction (`columns.AtOrAbove`, a superset), and
+    only those candidates are compared whole. The order, the cursor and
+    the refusal are the per-slot loop's, which the suite pins.
+
+    The digest is checked when the walk starts at 0, after the last
+    slab and before the end is reported: a resumed (offset) walk cannot
+    be, and the derivative seal is the audit that closes that gap."""
+    entry = index.build["files"]["spender_of"]
+    path = os.path.join(index.dir,
+                        checked_name(entry["file"], OutpointError))
+    rec = oi.SPENDER_REC
+    above = AtOrAbove(cycle_base5)
+    pos = start
+    for slab in read_checked_slabs(
+            path, rec, entry["sha256"] if start == 0 else None,
+            slab_bytes, start_record=start, error=OutpointError):
+        n = len(slab) // rec
+        flags = flags_and(nonzero_rows(slab, 0, rec, rec, n),
+                          above.flags(slab, 0, rec, n))
+        for i in positions(flags):
+            o = i * rec
+            slot = slab[o:o + rec]
+            if slot >= cycle_base5:
+                yield pos + i, slot
+        pos += n
+    yield pos, None
+
+
 class _ForwardOutputs:
     """A sliding window over the index's outputs.bin, for an ASCENDING
     stream of ordinals.
@@ -407,9 +452,9 @@ def _phase_scan(index, store, flush_records, checkpoint_every):
         spend_pos = state["spend_pos"] = 0
 
     outs = _index_stream(index, "outputs", oi.OUT_REC, out_pos)
-    slots = _index_stream(index, "spender_of", oi.SPENDER_REC, spend_pos)
-    tfo = _index_stream(index, "tx_first_out", oi.TFO_REC, tx_pos)
     cycle_base5 = state["out_sums_base"].to_bytes(ORD, "big")
+    slots = _owned_slots(index, spend_pos, cycle_base5)
+    tfo = _index_stream(index, "tx_first_out", oi.TFO_REC, tx_pos)
 
     # Checkpoints sit on transaction boundaries, so the resumed tx's
     # first output must be exactly where the output cursor stands.
@@ -447,18 +492,20 @@ def _phase_scan(index, store, flush_records, checkpoint_every):
         saw two rows with one key — the same rule, at the same layer,
         reading a different shape."""
         nonlocal spend_pos
-        for slot in slots:
-            if slot == oi.SLOT_MANY:
-                raise OutpointError(
-                    f"output ordinal {spend_pos} has MORE THAN ONE "
-                    "spender: this index records a duplicate_spends "
-                    "anomaly, and derivatives computed over one would "
-                    "be numbers that look true. Fix the source, do not "
-                    "derive from it")
-            if slot != UNSPENT and slot >= cycle_base5:
-                return spend_pos.to_bytes(ORD, "big") + slot
-            spend_pos += 1              # unspent, or an earlier cycle's
-        return None
+        got = next(slots, None)
+        if got is None:
+            return None
+        spend_pos, slot = got           # stepped over: unspent, or an
+        if slot is None:                # earlier cycle's; None = the end
+            return None
+        if slot == oi.SLOT_MANY:
+            raise OutpointError(
+                f"output ordinal {spend_pos} has MORE THAN ONE "
+                "spender: this index records a duplicate_spends "
+                "anomaly, and derivatives computed over one would "
+                "be numbers that look true. Fix the source, do not "
+                "derive from it")
+        return spend_pos.to_bytes(ORD, "big") + slot
 
     def flush_run(cat, records):
         state["run_seq"] += 1
@@ -714,6 +761,55 @@ def _blocks_prefix(index, n_blocks):
             "sha256": digest.hexdigest() if len(got) == want else None}
 
 
+# The seal reads history in slabs of about a million rows: the size the
+# column road was measured with, and a few tens of MB resident.
+HIST_SEAL_SLAB = (1 << 20) * HIST_REC
+
+
+def _history_totals(path, expect_sha, slab_bytes=HIST_SEAL_SLAB):
+    """(distinct locks, spent rows, spent satoshis) of a history file,
+    its sha256 checked on the way.
+
+    Asked of COLUMNS, slab by slab (`columns.py`): a row is spent when
+    the OR of its five spender bytes is not zero; the spent satoshis are
+    the value columns masked by that and summed by bit planes; a lock
+    begins wherever a row's 20 lock bytes differ from the row before it
+    (each column XOR-ed with itself one row down), plus the first row of
+    a slab when it differs from the last row of the previous one. The
+    loop it replaced read every row (3.8 billion on the 2026 chain, 620
+    to 690 s of a seal; 310 s for a prototype of this road, measured on
+    the same file); the
+    three numbers are the loop's, which the suite pins on random rows
+    with locks running across slab boundaries."""
+    locks = spent_rows = spent_sats = 0
+    prev_lock = None
+    for slab in read_checked_slabs(path, HIST_REC, expect_sha, slab_bytes,
+                                   error=OutpointError):
+        n = len(slab) // HIST_REC
+        spent = nonzero_rows(slab, HIST_DEDUP, ORD, HIST_REC, n)
+        spent_rows += spent.count(1)
+        spent_sats += field_sum(slab, HIST_VAL, VAL, HIST_REC, n,
+                                mask_of(spent))
+        locks += adjacent_differ(slab, 0, HIST_KEY, HIST_REC, n)
+        if slab[:HIST_KEY] != prev_lock:
+            locks += 1
+        last = (n - 1) * HIST_REC
+        prev_lock = slab[last:last + HIST_KEY]
+    return locks, spent_rows, spent_sats
+
+
+def _fee_total(path, slab_bytes=IO_CHUNK):
+    """(sha256 object, sum) of fees.bin: hashed once per slab, and the
+    7-byte fees summed by columns rather than one by one (97 s of a seal
+    on the 2026 chain; 22 s for a prototype of this road, measured on
+    the same file)."""
+    digest, total = hashlib.sha256(), 0
+    for slab in read_slabs(path, FEE_REC, slab_bytes, error=OutpointError):
+        digest.update(slab)
+        total += field_sum(slab, 0, FEE_REC, FEE_REC, len(slab) // FEE_REC)
+    return digest, total
+
+
 def _phase_seal(store, index):
     derived_dir, state = store.dir, store.state
     man = index.manifest
@@ -727,18 +823,8 @@ def _phase_seal(store, index):
             f"history.bin holds {entry['records']} rows but the index "
             f"has {ibuild['outputs']} outputs: exactly one row per output "
             "is the format's first invariant")
-    spent_sats = 0
-    spent_rows = 0
-    locks = 0
-    prev_lock = None
-    for rec in store.read(store.path(entry["file"]),
-                              HIST_REC, entry["sha256"]):
-        if rec[:HIST_KEY] != prev_lock:
-            locks += 1
-            prev_lock = rec[:HIST_KEY]
-        if rec[25:30] != UNSPENT:
-            spent_rows += 1
-            spent_sats += int.from_bytes(rec[HIST_VAL:], "big")
+    locks, spent_rows, spent_sats = _history_totals(
+        store.path(entry["file"]), entry["sha256"])
     files["history"] = dict(entry)
 
     # The cross-file identity: the satoshis history says were spent
@@ -778,13 +864,7 @@ def _phase_seal(store, index):
     if entry["records"] != ibuild["transactions"]:
         raise OutpointError("fees.bin does not hold one row per "
                             "transaction")
-    digest = hashlib.sha256()
-    fee_sum = 0
-    for slab in read_slabs(store.path(entry["file"]), FEE_REC,
-                           error=OutpointError):
-        digest.update(slab)              # once per slab, not per fee
-        for i in range(0, len(slab), FEE_REC):
-            fee_sum += int.from_bytes(slab[i:i + FEE_REC], "big")
+    digest, fee_sum = _fee_total(store.path(entry["file"]))
     if fee_sum != state["totals"]["total_fees_sats"]:
         raise OutpointError("fees.bin does not re-add to the committed "
                             "fee total")
@@ -979,6 +1059,61 @@ def _fee_tail_sum(path, start_tx, slab_bytes=IO_CHUNK):
     return dropped
 
 
+def _history_rewind_sift(n_out_cut, n_tx_cut):
+    """(sift_slab, spent) for the rewind of history: the slab sift
+    `GenStore.fuse` applies, and a one-item list that holds, once the
+    fusion is over, the satoshis of the surviving spent rows.
+
+    The rule is the per-row sift it replaced: a row whose OUTPUT is at
+    or above the cut goes (the output is not there yet); a row whose
+    SPENDER is at or above the cut goes back to UNSPENT, its value and
+    its key unchanged; the spent satoshis are summed on what survives.
+    Here the few rows either test can name are found by columns
+    (`columns.AtOrAbove`, a superset, each candidate compared whole),
+    the slab is copied only when a spender is put back, and the sum is
+    taken by columns on the slab as it will be written. On the 2026
+    chain the per-row sift was 1,589 s of a rewind; a prototype of this
+    road took 421 s on the same file. The suite pins the two roads to
+    the same bytes."""
+    out_cut = n_out_cut.to_bytes(ORD, "big")
+    tx_cut = n_tx_cut.to_bytes(ORD, "big")
+    above_out, above_tx = AtOrAbove(out_cut), AtOrAbove(tx_cut)
+    spent = [0]
+
+    def sift_slab(slab):
+        n = len(slab) // HIST_REC
+        resets = [i for i in positions(above_tx.flags(slab, HIST_DEDUP,
+                                                      HIST_REC, n))
+                  if slab[i * HIST_REC + HIST_DEDUP:
+                          i * HIST_REC + HIST_VAL] >= tx_cut]
+        if resets:
+            # A dropped row may be reset too: it is not written anyway.
+            slab = bytearray(slab)
+            for i in resets:
+                o = i * HIST_REC + HIST_DEDUP
+                slab[o:o + ORD] = UNSPENT
+        drops = [i for i in positions(above_out.flags(slab, HIST_KEY,
+                                                      HIST_REC, n))
+                 if slab[i * HIST_REC + HIST_KEY:
+                         i * HIST_REC + HIST_DEDUP] >= out_cut]
+        if drops:
+            view, parts, start = memoryview(slab), [], 0
+            for i in drops:
+                parts.append(view[start:i * HIST_REC])
+                start = (i + 1) * HIST_REC
+            parts.append(view[start:])
+            slab = b"".join(parts)
+            del view, parts
+            n -= len(drops)
+        if n:
+            spent[0] += field_sum(slab, HIST_VAL, VAL, HIST_REC, n,
+                                  mask_of(nonzero_rows(slab, HIST_DEDUP,
+                                                       ORD, HIST_REC, n)))
+        return slab
+
+    return sift_slab, spent
+
+
 def run_rewind(index_dir, derived_dir):
     """Take sealed derivatives back to the height their index now
     covers, so that their bytes equal those of a build that had
@@ -1012,27 +1147,14 @@ def run_rewind(index_dir, derived_dir):
         n_sp_cut = plan["spends"]
 
         if "history" not in plan["done"]:
-            out_cut = n_out_cut.to_bytes(ORD, "big")
-            tx_cut = n_tx_cut.to_bytes(ORD, "big")
-            spent = 0
-
-            def sift(rec):
-                nonlocal spent
-                if rec[HIST_KEY:HIST_DEDUP] >= out_cut:
-                    return None                  # the output is not there yet
-                if rec[HIST_DEDUP:HIST_DEDUP + ORD] >= tx_cut:
-                    rec = rec[:HIST_DEDUP] + UNSPENT + rec[30:]
-                elif rec[HIST_DEDUP:HIST_DEDUP + ORD] != UNSPENT:
-                    spent += int.from_bytes(rec[HIST_VAL:], "big")
-                return bytes(rec)
-
+            sift_slab, spent = _history_rewind_sift(n_out_cut, n_tx_cut)
             dups, delete = store.fuse(
                 "history", (HIST_REC, HIST_KEY, HIST_EVERY), "history",
-                dedup="last", dedup_len=HIST_DEDUP, sift=sift)
+                dedup="last", dedup_len=HIST_DEDUP, sift_slab=sift_slab)
             # The satoshis the fee walk must agree with at seal, counted
             # on the rows that survive: the identity is recomputed, not
             # carried over from a coverage that no longer exists.
-            state["totals"]["input_sats"] = spent
+            state["totals"]["input_sats"] = spent[0]
             plan["done"].append("history")
             store.commit(delete)
 
