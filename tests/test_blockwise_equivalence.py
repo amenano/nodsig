@@ -219,11 +219,17 @@ def _reference_fuse_spender_of(store, n_out, cut_tx=None):
     return marked, delete
 
 
+# Cuts a random draw seldom gives: zero, one, a first significant byte of
+# 0xFF, a field of all 0xFF but the last bit, byte boundaries.
+TRICKY_CUTS = (0, 1, 255, 256, 65535, 0x00FFFFFFFF, 0xFF00000000,
+               0xFFFFFFFFFE)
+
+
 def _spender(rnd, cut):
     """A spender ordinal: near the cut, small, or anywhere."""
     k = rnd.randrange(4)
-    if k == 0:
-        return max(1, cut + rnd.randrange(-3, 4))
+    if k == 0:                       # never the marker, 2^40-1
+        return min((1 << 40) - 2, max(1, cut + rnd.randrange(-3, 4)))
     if k == 1:
         return rnd.randrange(1, 400)
     return rnd.randrange(1, (1 << 40) - 1)
@@ -240,7 +246,8 @@ def _spender_world(rnd, rewind):
         n_out = rnd.randrange(0, n_old + 1)
     else:
         n_out = n_old + rnd.randrange(0, 40)
-    cut = rnd.choice((rnd.randrange(1, 400), rnd.randrange(1, 1 << 40)))
+    cut = rnd.choice((rnd.randrange(1, 400), rnd.randrange(1, 1 << 40),
+                      rnd.choice(TRICKY_CUTS)))
     slots, extra = [], []
     for o in range(n_old):
         k = rnd.randrange(10)
@@ -360,6 +367,64 @@ def test_the_spender_fusion_refuses_runs_out_of_order(tmp):
         oi._fuse_spender_of(store, 20, slab_bytes=oi.SPENDER_REC * 100)
 
 
+def _unsorted_run(store, edges):
+    """A spends run written as given, NOT sorted, and named in the state
+    with its true digest: what a producer bug would leave behind."""
+    store.make_runs_dir()
+    name = "run_000009_spends.bin"
+    blob = b"".join(edges)
+    with open(store.run_path(name), "wb") as f:
+        f.write(blob)
+    store.state["runs"] = [{"name": name, "category": "spends",
+                            "records": len(edges),
+                            "sha256": hashlib.sha256(blob).hexdigest(),
+                            "bytes": len(blob)}]
+
+
+@pytest.mark.parametrize("marker", [False, True])
+def test_runs_out_of_order_are_refused_over_a_previous_generation(
+        tmp, marker):
+    """The two roads an append takes over slots it already had: the
+    plain one (no marker in the piece) and the general one (a marker
+    beside the edges). An edge below the last one, in the same piece or
+    in an earlier one, would otherwise land on a slot already written."""
+    slots = [UNSPENT] * 20
+    if marker:
+        slots[2] = MANY
+    for edges, slab in (([o5(9) + o5(3), o5(4) + o5(2)], 100),   # one piece
+                        ([o5(12) + o5(3), o5(4) + o5(2)], 10)):  # two
+        d = os.path.join(tmp, f"{marker}-{slab}")
+        store = _spender_store(d, (20, 20, 5, slots, [], []))
+        _unsorted_run(store, edges)
+        with pytest.raises(oi.OutpointError, match="out of order"):
+            oi._fuse_spender_of(store, 20,
+                                slab_bytes=oi.SPENDER_REC * slab)
+
+
+def test_an_edge_past_the_last_output_is_refused(tmp):
+    """Carried from piece to piece, the edge past n_out must still be
+    there at the end to be refused, on both kinds of piece."""
+    for n_old, slab in ((0, 3), (12, 3), (12, 100)):
+        d = os.path.join(tmp, f"{n_old}-{slab}")
+        store = _spender_store(d, (n_old, 12, 5, [UNSPENT] * n_old, [],
+                                   [[o5(3) + o5(1), o5(12) + o5(2)]]))
+        with pytest.raises(oi.OutpointError, match="past the 12"):
+            oi._fuse_spender_of(store, 12,
+                                slab_bytes=oi.SPENDER_REC * slab)
+
+
+@pytest.mark.parametrize("claimed", [7, 11])
+def test_a_state_that_miscounts_the_slots_is_refused(tmp, claimed):
+    """The file is the one the digest describes, but the state says it
+    holds more or fewer slots: corrupt state. The slot loop used the
+    first n slots in silence (fewer) or stopped with StopIteration
+    (more); both are refusals now."""
+    store = _spender_store(tmp, (9, 12, 5, [o5(4)] * 9, [], []))
+    store.state["files"]["spender_of"]["records"] = claimed
+    with pytest.raises(oi.OutpointError, match="corrupt state"):
+        oi._fuse_spender_of(store, 12, slab_bytes=oi.SPENDER_REC * 4)
+
+
 def test_checked_slabs_are_the_records_of_read_fixed(tmp):
     rnd = random.Random(3)
     path = os.path.join(tmp, "f.bin")
@@ -416,7 +481,7 @@ def test_the_cycle_finds_the_edges_the_slot_loop_found(tmp):
     rnd = random.Random(17)
     for trial in range(300):
         cut = rnd.choice((0, rnd.randrange(1, 400),
-                          rnd.randrange(1, 1 << 40)))
+                          rnd.randrange(1, 1 << 40), rnd.choice(TRICKY_CUTS)))
         n = rnd.randrange(0, 120)
         slots = []
         for _ in range(n):
@@ -464,14 +529,14 @@ def _history_rows(rnd, n, cut_out=None, cut_tx=None):
     for _ in range(n):
         lock = rnd.choice(locks)
         if cut_out is not None and rnd.random() < 0.5:
-            out = max(0, cut_out + rnd.randrange(-4, 5))
+            out = min((1 << 40) - 1, max(0, cut_out + rnd.randrange(-4, 5)))
         else:
             out = rnd.randrange(1 << rnd.choice((8, 16, 40)))
         k = rnd.randrange(4)
         if k == 0:
             sp = 0
         elif cut_tx is not None and k == 1:
-            sp = max(1, cut_tx + rnd.randrange(-4, 5))
+            sp = min((1 << 40) - 2, max(1, cut_tx + rnd.randrange(-4, 5)))
         else:
             sp = rnd.randrange(1, (1 << 40) - 1)
         val = rnd.choice((0, 1, 546, rnd.randrange(1 << 56), (1 << 56) - 1))
@@ -583,9 +648,11 @@ def test_the_rewind_writes_what_the_row_sift_wrote(tmp, monkeypatch):
     rnd = random.Random(31)
     for trial in range(300):
         cut_out = rnd.choice((rnd.randrange(1, 300),
-                              rnd.randrange(1, 1 << 40)))
+                              rnd.randrange(1, 1 << 40),
+                              rnd.choice(TRICKY_CUTS)))
         cut_tx = rnd.choice((rnd.randrange(1, 300),
-                             rnd.randrange(1, 1 << 40)))
+                             rnd.randrange(1, 1 << 40),
+                             rnd.choice(TRICKY_CUTS)))
         rows = _history_rows(rnd, rnd.randrange(0, 80), cut_out, cut_tx)
         spec = (HIST, dv.HIST_KEY, rnd.randrange(1, 5))
         a = _history_store(os.path.join(tmp, f"a{trial}"), rows)
