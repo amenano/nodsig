@@ -21,6 +21,75 @@ contract, the **CLI** is convenience, and `reveal-archive-v2` inside a tool
 numbered 1.3.0 is not a discrepancy. Artifacts are identified by their
 fingerprint, never by a tag.
 
+## 3.4.6 (the loops over whole files of an append walk them by slabs and columns)
+
+A release of speed, and three refusals for inputs that can only be corrupt:
+no format moves, no fingerprint moves, no command changes.
+
+Measured on a one-day append of the 2026 chain, 73% of the time of the index
+and the derivatives went to three loops of Python over whole files that change,
+or count, a handful of their records: the fusion of `spender_of.bin` (725 s),
+the derivatives' re-read of it to find one cycle's edges (241 s of a 269 s
+phase), and the derivatives' seal (743 s, of which 620–690 s the statistics of
+`history` and 97 s the sum of `fees`). A fourth was in the derivatives'
+rewind: the per-row sift of `history` (1,589 s). Each now walks its file a slab
+at a time and asks its questions of byte columns (new module `columns`): the
+slabs are copied, hashed or summed whole, and only the records a column test
+singles out are settled one by one. The fusion of `spender_of.bin` takes the
+same road inside a rewind of the index.
+
+**What is measured, and what is not yet.** Prototypes of these roads, run on
+the same files of the 2026 chain, took 36, 25, 310, 22 and 421 s against the
+725, 241, 690, 97 and 1,589 above. The roads in this release are not those
+prototypes, and they have not yet been timed on the full chain. What has been
+timed is the fusion of `spender_of.bin` on a synthetic file of 2 million slots,
+on a laptop: an append that gives a few slots an edge went from 1.1 s to
+0.07 s, and a first build, where nearly every slot receives one, took 1.19 s
+against 1.18. A first build is not faster, and is not meant to be: the work
+there is the edges themselves.
+
+**The same bytes.** `tests/test_blockwise_equivalence.py` writes each replaced
+loop the old way and pins every road to its bytes, digests and counts, on
+random records with slabs small enough that every case falls across a
+boundary, and with cuts drawn from a list a random draw seldom gives (zero,
+one, byte boundaries, a first significant byte of 0xFF). An outside review of
+the new roads against 3.4.5 found no difference in bytes; the refusals it
+found the suite did not reach now each have a test that fails without them.
+
+**Three refusals are new**, all `OutpointError`, all for inputs the old loops
+could only have met as corruption:
+
+- **spend runs out of order** are refused where they are seen. The per-slot
+  walk refused an edge below its position only at the end; written by
+  position, it would land on a slot already settled.
+- **two `history` rows with one key** in a generation its own fusion
+  deduplicated are refused with a count of the pairs. The old sift dropped the
+  second one in silence.
+- **a state that miscounts the slots** of the previous `spender_of.bin` is
+  refused. With fewer slots than the file holds, the old loop used the first
+  ones in silence; with more, it stopped on a bare `StopIteration`.
+
+### Command line
+
+Nothing changed.
+
+### Formats
+
+Nothing changed, and no byte of a published artifact moves.
+
+### Do your artifacts still work?
+
+Yes, all of them, as they are, with the same fingerprints. An artifact that
+trips one of the new refusals was already corrupt under 3.4.5; the message
+says which file and asks for a rebuild.
+
+### Documentation
+
+`docs/ARCHITECTURE.md` names `columns` among the shared components and, under
+step (2), says which four loops took the slab road, what each cost on the
+2026 chain and what the prototypes took. It also says that the derivatives'
+rewind of `history` no longer sifts row by row.
+
 ## 3.4.5 (a rewind of the derivatives summed its fee tail in pieces that split records)
 
 A correction, and nothing else: no format moves, no fingerprint moves, no
