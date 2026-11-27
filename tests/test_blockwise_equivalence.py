@@ -696,3 +696,100 @@ def test_a_slab_sift_refuses_what_its_road_cannot_say(tmp):
                            dedup_len=dv.HIST_DEDUP, sift_slab=keep)
         finally:
             genstore.IO_CHUNK = old
+
+
+# ---------------------------------------------------------------------------
+# The rewind of the resolver (txid_index): a txid goes when the outputs
+# it created are at or above the cut.
+# ---------------------------------------------------------------------------
+
+TXID = oi.RESOLVER_REC
+
+
+def _reference_txid_sift(n_out_cut):
+    """outpoint_index.run_rewind's per-record sift as it was (v3.4.6)."""
+    cut5 = n_out_cut.to_bytes(ORD, "big")
+    return lambda r: r if r[32:32 + ORD] < cut5 else None
+
+
+def _txid_rows(rnd, n, cut):
+    """Resolver records sorted by txid, their first output on both sides
+    of the cut and on it."""
+    txids = sorted({rnd.randbytes(32) for _ in range(n)})
+    rows = []
+    for t in txids:
+        first = rnd.choice((cut, max(cut - 1, 0), min(cut + 1, (1 << 40) - 1),
+                            rnd.randrange(0, 300), rnd.randrange(1 << 40),
+                            rnd.choice(TRICKY_CUTS), (1 << 40) - 1))
+        rows.append(t + o5(first) + rnd.randrange(1, 1 << 24).to_bytes(3, "big"))
+    return rows
+
+
+def _txid_store(d, rows):
+    os.makedirs(d, exist_ok=True)
+    state = {"runs": [], "files": {}, "caches": {}, "generation": 5}
+    store = GenStore(d, state, label="index", error=oi.OutpointError)
+    blob = b"".join(rows)
+    with open(store.path("txid_index_g0005.bin"), "wb") as f:
+        f.write(blob)
+    with open(store.path("txid_index_g0005.lad"), "wb") as f:
+        f.write(b"")
+    state["files"]["txid_index"] = {
+        "file": "txid_index_g0005.bin", "records": len(rows),
+        "sha256": hashlib.sha256(blob).hexdigest()}
+    state["caches"]["txid_index"] = {"file": "txid_index_g0005.lad",
+                                     "every": 3, "sha256": "x"}
+    return store
+
+
+def _txid_outcome(store, got):
+    dups, delete = got
+    st = store.state
+    out = {"dups": dups, "files": st["files"], "caches": st["caches"],
+           "generation": st["generation"],
+           "delete": sorted(os.path.relpath(p, store.dir) for p in delete)}
+    for what in ("files", "caches"):
+        with open(store.path(st[what]["txid_index"]["file"]), "rb") as f:
+            out[what + "_bytes"] = f.read()
+    return out
+
+
+def test_the_resolver_rewind_writes_what_the_record_sift_wrote(
+        tmp, monkeypatch):
+    from nodsig import genstore
+    rnd = random.Random(47)
+    kept_some = dropped_some = False
+    for trial in range(300):
+        cut = rnd.choice((rnd.randrange(1, 300), rnd.randrange(1, 1 << 40),
+                          rnd.choice(TRICKY_CUTS)))
+        rows = _txid_rows(rnd, rnd.randrange(0, 80), cut)
+        spec = (TXID, 32, rnd.randrange(1, 5))
+        a = _txid_store(os.path.join(tmp, f"a{trial}"), rows)
+        b = _txid_store(os.path.join(tmp, f"b{trial}"), rows)
+        want = _txid_outcome(a, a.fuse("txid_index", spec, "txids",
+                                       dedup="last",
+                                       sift=_reference_txid_sift(cut)))
+        monkeypatch.setattr(genstore, "IO_CHUNK", TXID * rnd.randrange(1, 9))
+        got = _txid_outcome(b, b.fuse("txid_index", spec, "txids",
+                                      dedup="last",
+                                      sift_slab=oi._txid_rewind_sift(cut)))
+        monkeypatch.undo()
+        assert got == want, trial
+        kept = got["files"]["txid_index"]["records"]
+        kept_some = kept_some or kept > 0
+        dropped_some = dropped_some or kept < len(rows)
+    assert kept_some and dropped_some
+
+
+def test_the_resolver_rewind_still_proves_the_resolver(tmp):
+    rows = _txid_rows(random.Random(3), 40, 1000)
+    store = _txid_store(os.path.join(tmp, "a"), rows)
+    path = store.path("txid_index_g0005.bin")
+    with open(path, "r+b") as f:
+        f.seek(TXID * 17 + 5)
+        byte = f.read(1)
+        f.seek(TXID * 17 + 5)
+        f.write(bytes([byte[0] ^ 1]))
+    with pytest.raises(oi.OutpointError):
+        store.fuse("txid_index", (TXID, 32, 4), "txids", dedup="last",
+                   sift_slab=oi._txid_rewind_sift(1000))

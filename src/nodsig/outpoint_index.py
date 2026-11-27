@@ -1289,6 +1289,39 @@ def _cut_at(index_dir, height):
             int.from_bytes(rec[ORD:2 * ORD], "big"))
 
 
+def _txid_rewind_sift(n_out_cut):
+    """The slab sift `GenStore.fuse` applies to the resolver in a rewind:
+    a record whose first output is at or above the cut goes, every other
+    one keeps its bytes.
+
+    The rule is the per-record sift it replaced. The records above the
+    cut are the few of the blocks taken away, scattered over the whole
+    file because it is sorted by txid: they are found by columns
+    (`columns.AtOrAbove`, a superset, each candidate compared whole) and
+    a slab that holds none is written as it was read. The suite pins the
+    two roads to the same bytes."""
+    cut5 = n_out_cut.to_bytes(ORD, "big")
+    above = AtOrAbove(cut5)
+
+    def sift_slab(slab):
+        n = len(slab) // RESOLVER_REC
+        drops = [i for i in positions(above.flags(slab, 32, RESOLVER_REC, n))
+                 if slab[i * RESOLVER_REC + 32:
+                         i * RESOLVER_REC + 32 + ORD] >= cut5]
+        if not drops:
+            return slab
+        view, parts, start = memoryview(slab), [], 0
+        for i in drops:
+            parts.append(view[start:i * RESOLVER_REC])
+            start = (i + 1) * RESOLVER_REC
+        parts.append(view[start:])
+        out = b"".join(parts)
+        del view, parts
+        return out
+
+    return sift_slab
+
+
 def run_rewind(index_dir, graph_dir, to_height):
     """Take a sealed index back to a height it already covers, so that
     its bytes equal those of a build that had stopped there.
@@ -1328,10 +1361,9 @@ def run_rewind(index_dir, graph_dir, to_height):
     # The resolver keeps an output ordinal, not a transaction's: a txid
     # is dropped when the outputs it created are above the cut.
     if "txid_index" not in plan["done"]:
-        cut5 = n_out_cut.to_bytes(ORD, "big")
         dups, delete = store.fuse(
             "txid_index", MERGED["txid_index"], "txids", dedup="last",
-            sift=lambda r: r if r[32:32 + ORD] < cut5 else None)
+            sift_slab=_txid_rewind_sift(n_out_cut))
         state["totals"]["overwritten_txids"] = (
             n_tx_cut - state["files"]["txid_index"]["records"])
         plan["done"].append("txid_index")

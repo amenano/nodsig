@@ -256,7 +256,8 @@ piece: the bytes move once, the ladder is sampled by arithmetic, and the
 duplicate count is taken a column at a time rather than a record at a time. The
 boundaries keep the per-record path, and so does a rewind through a per-record
 sift, which may drop or rewrite any record (the derivatives' rewind of
-`history` no longer is one: see the next paragraph). It is the same loop and the same rules either way, which
+`history` and the index's rewind of `txid_index` no longer are: see the next
+paragraph). It is the same loop and the same rules either way, which
 is what the suite asserts: same bytes, same ladder, same duplicate count and
 same duplicate log as the plain walk, against a reference written the obvious
 way. Measured on synthetic files with the four real shapes: **3.4×–11× on an
@@ -276,7 +277,10 @@ seal (743 s, of which 620–690 s the statistics of `history` and 97 s the sum o
 Each now walks its file by slabs and asks its questions of byte columns
 (`columns`): the slabs are copied, hashed or summed whole, and only the records
 a column test singles out are looked at one by one. Prototypes of these roads,
-measured on the same files, took 36, 25, 310, 22 and 421 s. Nothing moves in the
+measured on the same files, took 36, 25, 310, 22 and 421 s. The index's rewind
+sifted `txid_index` one record at a time as well (367 s); it now drops the
+records of the blocks taken away by the same column test, a slab at a time
+(132 s in a prototype on the same file). Nothing moves in the
 formats: the bytes, digests and counts are the loops' own, which the suite pins
 against references written the old way, on random records with slabs small
 enough that every case falls across a boundary. A first build, where nearly
