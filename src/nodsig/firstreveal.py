@@ -35,9 +35,11 @@ from nodsig import home
 from nodsig.artifact import (WallClock, declared_parent, identity_fingerprint,
                              make_identity, producer, seal_manifest,
                              verify_sealed)
+from nodsig.columns import AtOrAbove, positions
 from nodsig.genstore import GenStore, new_state_fields
 from nodsig.recio import (IO_CHUNK, atomic_json, budgeted_slab, checked_name,
-                          durable_replace, read_fixed, read_json, sha_file)
+                          durable_replace, read_checked_slabs, read_json,
+                          sha_file)
 
 FORMAT_TAG = "firstreveal-v2"
 STATE_NAME = "state.json"
@@ -53,6 +55,7 @@ OFF = 5                              # a row index, u40
 KEYS_FILE = "keys.bin"
 OFF_FILE = "first_off.bin"
 KEYS_REC = ra.rec_width(CAT)         # the parent record: digest | flags | h
+SCAN_SLAB = IO_CHUNK                 # the scan walks the keys by slabs of this
 FP_ORDER = ("keys", "first_off")
 KEEP_TOP = (KEYS_FILE, OFF_FILE)
 
@@ -213,11 +216,24 @@ def _phase_scan(store, keys_path, keys_sha, flush_records):
     sealed height is one row: the trailing height moves to the front and
     the digest follows, so the run sort puts time first. On a fresh
     build every record qualifies; on an append only the new heights do,
-    and that filter is what makes the append an append."""
+    and that filter is what makes the append an append.
+
+    The file is walked by slabs and the filter is asked of the height
+    column (`columns.AtOrAbove`, a superset, each candidate compared
+    whole), so an append steps over the records it does not want without
+    looking at them one by one. The rows, the runs they are flushed in
+    and the cursor a checkpoint leaves are those of the per-record loop
+    this replaced, which the suite pins."""
     state = store.state
     store.make_runs_dir()
     buf = []
-    sealed_to = state["sealed_to"]
+    off = KEYS_REC - H
+    floor = state["sealed_to"] + 1
+    # A table sealed at the last height a record can carry wants nothing.
+    above = floor5 = None
+    if floor < 1 << (8 * H):
+        floor5 = floor.to_bytes(H, "big")
+        above = AtOrAbove(floor5)
 
     def flush():
         if not buf:
@@ -227,22 +243,33 @@ def _phase_scan(store, keys_path, keys_sha, flush_records):
         store.write_run(name, LOGICAL, buf)
         buf.clear()
 
-    def checkpoint():
+    def checkpoint(pos):
         flush()
-        state["keys_pos"] = consumed
+        state["keys_pos"] = pos
         store.write_state()
 
     start = state["keys_pos"]
     consumed = start
     expect = keys_sha if start == 0 else None
     last_cp = time.monotonic()
-    for rec in read_fixed(keys_path, KEYS_REC, expect_sha=expect,
-                          start_record=start, error=FirstRevealError):
-        if int.from_bytes(rec[KEYS_REC - H:], "big") > sealed_to:
-            buf.append(bytes(rec[KEYS_REC - H:]) + bytes(rec[:KEY]))
-        consumed += 1
-        if len(buf) >= flush_records or time.monotonic() - last_cp > 300:
-            checkpoint()
+    for slab in read_checked_slabs(keys_path, KEYS_REC, expect, SCAN_SLAB,
+                                   start_record=start,
+                                   error=FirstRevealError):
+        n = len(slab) // KEYS_REC
+        if above is not None:
+            for i in positions(above.flags(slab, off, KEYS_REC, n)):
+                o = i * KEYS_REC
+                h = slab[o + off:o + KEYS_REC]
+                if h >= floor5:
+                    buf.append(bytes(h) + bytes(slab[o:o + KEY]))
+                    if len(buf) >= flush_records:
+                        # The cursor stands just past the row that
+                        # filled the run, as the record loop left it.
+                        checkpoint(consumed + i + 1)
+                        last_cp = time.monotonic()
+        consumed += n
+        if time.monotonic() - last_cp > 300:
+            checkpoint(consumed)
             last_cp = time.monotonic()
     flush()
     state["keys_pos"] = consumed

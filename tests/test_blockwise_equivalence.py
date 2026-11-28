@@ -41,6 +41,7 @@ import tempfile
 import pytest
 
 from nodsig import columns as co
+from nodsig import firstreveal as fr
 from nodsig import nonces as nn
 from nodsig import outpoint_index as oi
 from nodsig.genstore import GenStore
@@ -921,3 +922,125 @@ def test_the_tallies_still_prove_the_census(tmp):
         f.write(bytes([byte[0] ^ 1]))
     with pytest.raises(nn.NonceError, match="sha256"):
         nn._tallies(d, state)
+
+
+# ---------------------------------------------------------------------------
+# The scan of firstreveal: the archive's keys above the sealed height.
+# ---------------------------------------------------------------------------
+
+class _ScanStore:
+    """What a `_phase_scan` asks of its GenStore, kept in memory: every
+    run as it was written and the state as it stood at every write."""
+
+    def __init__(self, state):
+        self.state = state
+        self.runs = []
+        self.states = []
+
+    def make_runs_dir(self):
+        pass
+
+    def write_run(self, name, category, records, into=None):
+        self.runs.append((name, category, [bytes(r) for r in records]))
+        return len(records)
+
+    def write_state(self):
+        self.states.append(dict(self.state))
+
+
+def _reference_firstreveal_scan(store, keys_path, keys_sha, flush_records):
+    """firstreveal._phase_scan's per-record loop as it was (v3.4.6),
+    without the checkpoint by the clock."""
+    from nodsig.recio import read_fixed
+    state = store.state
+    buf = []
+    sealed_to = state["sealed_to"]
+
+    def flush():
+        if not buf:
+            return
+        state["run_seq"] += 1
+        name = f"run_{state['run_seq']:06d}_{fr.LOGICAL}.bin"
+        store.write_run(name, fr.LOGICAL, buf)
+        buf.clear()
+
+    start = state["keys_pos"]
+    consumed = start
+    expect = keys_sha if start == 0 else None
+    for rec in read_fixed(keys_path, fr.KEYS_REC, expect_sha=expect,
+                          start_record=start, error=fr.FirstRevealError):
+        if int.from_bytes(rec[fr.KEYS_REC - fr.H:], "big") > sealed_to:
+            buf.append(bytes(rec[fr.KEYS_REC - fr.H:]) + bytes(rec[:fr.KEY]))
+        consumed += 1
+        if len(buf) >= flush_records:
+            flush()
+            state["keys_pos"] = consumed
+            store.write_state()
+    flush()
+    state["keys_pos"] = consumed
+    store.write_state()
+
+
+def _keys_file(path, rnd, n, sealed_to):
+    top = (1 << (8 * fr.H)) - 1
+    rows = []
+    for d in sorted({rnd.randbytes(fr.KEY) for _ in range(n)}):
+        h = rnd.choice((sealed_to, min(sealed_to + 1, top),
+                        max(sealed_to - 1, 0), rnd.randrange(300),
+                        rnd.randrange(top + 1), 0, top,
+                        rnd.choice((255, 256, 65535, 65536))))
+        rows.append(d + rnd.randbytes(fr.KEYS_REC - fr.KEY - fr.H)
+                    + h.to_bytes(fr.H, "big"))
+    blob = b"".join(rows)
+    with open(path, "wb") as f:
+        f.write(blob)
+    return len(rows), hashlib.sha256(blob).hexdigest()
+
+
+def test_the_firstreveal_scan_writes_what_the_record_loop_wrote(
+        tmp, monkeypatch):
+    rnd = random.Random(59)
+    top = (1 << (8 * fr.H)) - 1
+    emitted = skipped = resumed = False
+    for trial in range(400):
+        sealed_to = rnd.choice((0, 0, rnd.randrange(300), rnd.randrange(top),
+                                255, 256, 65535, 65536, top - 1, top))
+        path = os.path.join(tmp, f"k{trial}.bin")
+        n, sha = _keys_file(path, rnd, rnd.randrange(0, 90), sealed_to)
+        flush = rnd.choice((1, 2, 5, 1000))
+        # A fresh scan, then one resumed from every state the first wrote.
+        starts = [{"keys_pos": 0, "run_seq": 0, "sealed_to": sealed_to}]
+        while starts:
+            st = starts.pop()
+            a, b = _ScanStore(dict(st)), _ScanStore(dict(st))
+            _reference_firstreveal_scan(a, path, sha, flush)
+            monkeypatch.setattr(fr, "SCAN_SLAB",
+                                fr.KEYS_REC * rnd.choice((1, 2, 3, 7, 64)))
+            fr._phase_scan(b, path, sha, flush)
+            monkeypatch.undo()
+            assert (b.runs, b.states, b.state) == (a.runs, a.states,
+                                                   a.state), trial
+            rows = sum(len(r[2]) for r in a.runs)
+            emitted = emitted or rows > 0
+            skipped = skipped or rows < n - st["keys_pos"]
+            if st["keys_pos"] == 0:
+                for mid in a.states[:-1]:
+                    if 0 < mid["keys_pos"] < n:
+                        starts.append({"keys_pos": mid["keys_pos"],
+                                       "run_seq": mid["run_seq"],
+                                       "sealed_to": sealed_to})
+                        resumed = True
+    assert emitted and skipped and resumed
+
+
+def test_the_firstreveal_scan_still_proves_the_keys(tmp):
+    path = os.path.join(tmp, "k.bin")
+    n, sha = _keys_file(path, random.Random(9), 60, 1000)
+    with open(path, "r+b") as f:
+        f.seek(fr.KEYS_REC * 30 + 2)
+        byte = f.read(1)
+        f.seek(fr.KEYS_REC * 30 + 2)
+        f.write(bytes([byte[0] ^ 1]))
+    store = _ScanStore({"keys_pos": 0, "run_seq": 0, "sealed_to": 1000})
+    with pytest.raises(fr.FirstRevealError, match="sha256"):
+        fr._phase_scan(store, path, sha, 1000)

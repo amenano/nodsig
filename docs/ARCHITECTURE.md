@@ -285,7 +285,12 @@ recounted its six tallies one record at a time (803 s of a 921 s fusion); they
 are now asked of columns too: the flag bits counted on the flags column, the
 highest height taken a byte column at a time, the repeated points found by
 setting the point columns against themselves moved one row down (132 s in a
-prototype). Nothing moves in the
+prototype). The scan of `firstreveal` read every key of the archive to keep
+the ones above its sealed height (278 s on an append); it now asks the height
+column, and writes the same rows in the same runs with the same cursor at
+every checkpoint (27 s in a prototype; on a first build, where every key is
+kept, about three quarters of the loop's time on synthetic files). Nothing
+moves in the
 formats: the bytes, digests and counts are the loops' own, which the suite pins
 against references written the old way, on random records with slabs small
 enough that every case falls across a boundary. A first build, where nearly
