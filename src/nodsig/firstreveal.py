@@ -221,9 +221,11 @@ def _phase_scan(store, keys_path, keys_sha, flush_records):
     The file is walked by slabs and the filter is asked of the height
     column (`columns.AtOrAbove`, a superset, each candidate compared
     whole), so an append steps over the records it does not want without
-    looking at them one by one. The rows, the runs they are flushed in
-    and the cursor a checkpoint leaves are those of the per-record loop
-    this replaced, which the suite pins."""
+    looking at them one by one. The rows are those of the per-record
+    loop this replaced, and so are the runs they are flushed in and the
+    cursor each checkpoint leaves when it is the count of rows that
+    calls it; the checkpoint by the clock comes at the end of a slab,
+    where the loop took it after any record. The suite pins both."""
     state = store.state
     store.make_runs_dir()
     buf = []

@@ -603,7 +603,9 @@ def resolve_join(spends, resolver, tolerate_unresolved, totals):
     handful against the whole resolver, and nearly every slab is
     stepped over whole). What is yielded, counted and refused is what
     the per-record join yielded, counted and refused, which the suite
-    pins.
+    pins, for the inputs a build gives it: both streams SORTED. On
+    streams out of order the two joins do not answer alike, and neither
+    answer means anything.
 
     Yields 10-byte spend records (spent ordinal, spender ordinal), in
     prevout order — the caller re-sorts them by spent ordinal, which
@@ -642,16 +644,47 @@ def resolve_join(spends, resolver, tolerate_unresolved, totals):
             if ptxid != cached_txid:
                 if ptxid > last:
                     break               # a later slab holds it, or none
-                # In the window, a match that does not begin a record is
-                # the tail of one txid and the head of the next fields.
-                o = slab.find(ptxid, pos, pos + RESOLVE_WINDOW)
-                while o >= 0 and o % RESOLVER_REC:
-                    o = slab.find(ptxid, o + 1, pos + RESOLVE_WINDOW)
+                # Every record before `pos` is below this txid. The two
+                # records there settle most spends by themselves: on a
+                # first build the txid is one of them, and a txid the
+                # resolver does not hold is seen as soon as one of them
+                # is above it.
+                here = slab[pos:pos + 32]
+                if here >= ptxid:
+                    o = pos if here == ptxid else -2
+                else:
+                    o = pos + RESOLVER_REC
+                    here = slab[o:o + 32]
+                    if here != ptxid:
+                        o = -2 if here > ptxid else -1
+                if o == -2:
+                    unknown(ptxid)
+                    s = next(spends, None)
+                    continue
+                if o == -1:
+                    # In the window, a match that does not begin a record
+                    # is the tail of one txid and the head of the next
+                    # fields.
+                    o = slab.find(ptxid, pos, pos + RESOLVE_WINDOW)
+                    while o >= 0 and o % RESOLVER_REC:
+                        o = slab.find(ptxid, o + 1, pos + RESOLVE_WINDOW)
                 if o < 0:
+                    # Not in the window: bisect, but only as far as the
+                    # txid can be. The reach doubles until a record at
+                    # or past it is met, so a txid a few records on (or
+                    # one the resolver does not hold, between two that
+                    # are near) costs a few probes and not the slab's
+                    # logarithm.
                     if txids is None:
                         txids = _SlabTxids(slab)
+                    lo = pos // RESOLVER_REC
+                    hi, step = lo + 1, 1
+                    while hi < txids.n and txids[hi - 1] < ptxid:
+                        lo = hi
+                        step += step
+                        hi += step
                     o = bisect.bisect_left(
-                        txids, ptxid, pos // RESOLVER_REC) * RESOLVER_REC
+                        txids, ptxid, lo, min(hi, txids.n)) * RESOLVER_REC
                     pos = o
                     if o == size or slab[o:o + 32] != ptxid:
                         unknown(ptxid)

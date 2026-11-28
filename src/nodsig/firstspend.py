@@ -250,13 +250,16 @@ def _phase_scan(store, hist_path, hist_sha, hist_rec, flush_records):
     # A table sealed by 1.x has no `emit_from`; it can only be appended
     # to here, and an append sets it before the scan. A spender is never
     # 0 (the unspent sentinel), so a floor of 0 and one of 1 are one.
-    floor = max(state.get("emit_from", 0), 1).to_bytes(ORD, "big")
-    above = AtOrAbove(floor)
+    # A floor no spender can reach (only a corrupt manifest gives one)
+    # wants nothing; the file is still read whole, and proven.
+    floor = max(state.get("emit_from", 0), 1)
+    floor = floor.to_bytes(ORD, "big") if floor < 1 << (8 * ORD) else None
+    above = AtOrAbove(floor) if floor is not None else None
     sp = 20 + ORD                        # the spender's offset in a row
     unspent = bytes(ORD)
 
     def close(group):
-        if group[1] is not None and group[1] >= floor:
+        if floor is not None and group[1] is not None and group[1] >= floor:
             buf.append(group[1] + group[0])
 
     def least(slab, a, e):
@@ -299,7 +302,11 @@ def _phase_scan(store, hist_path, hist_sha, hist_rec, flush_records):
             m = least(slab, 0, b)
             if m is not None and (carried[1] is None or m < carried[1]):
                 carried[1] = m
-        if b < n:
+        if b < n and above is None:
+            t = same.rfind(0)
+            carried = [slab[t * hist_rec:t * hist_rec + 20], None]
+            opened = base + t
+        elif b < n:
             if carried is not None:
                 close(carried)
             t = same.rfind(0)           # the slab's last group begins here

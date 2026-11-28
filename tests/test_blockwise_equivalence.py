@@ -1385,3 +1385,114 @@ def test_the_firstspend_scan_still_proves_the_history(tmp):
     store = _ScanStore({"hist_pos": 0, "run_seq": 0, "emit_from": 500})
     with pytest.raises(fsp.FirstSpendError, match="sha256"):
         fsp._phase_scan(store, path, sha, 37, 1000)
+
+
+# ---------------------------------------------------------------------------
+# What an outside review of these roads found the suite did not reach.
+# ---------------------------------------------------------------------------
+
+def test_a_floor_no_spender_reaches_emits_nothing_and_still_proves(tmp):
+    # Only a corrupt manifest gives firstspend such a floor; the loop
+    # emitted nothing for it, and so does the scan by slabs.
+    path = os.path.join(tmp, "h.bin")
+    rows, sha = _history_file(path, random.Random(13), 60, 1 << 39, 37)
+    for emit_from in (1 << 40, (1 << 40) + 5, 1 << 60):
+        a = _ScanStore({"hist_pos": 0, "run_seq": 0, "emit_from": emit_from})
+        b = _ScanStore({"hist_pos": 0, "run_seq": 0, "emit_from": emit_from})
+        _reference_firstspend_scan(a, path, sha, 37, 1000)
+        fsp._phase_scan(b, path, sha, 37, 1000)
+        assert a.runs == b.runs == []
+        assert b.state["hist_pos"] == a.state["hist_pos"] == len(rows)
+    with open(path, "r+b") as f:
+        f.seek(37 * 20 + 3)
+        byte = f.read(1)
+        f.seek(37 * 20 + 3)
+        f.write(bytes([byte[0] ^ 1]))
+    store = _ScanStore({"hist_pos": 0, "run_seq": 0, "emit_from": 1 << 40})
+    with pytest.raises(fsp.FirstSpendError, match="sha256"):
+        fsp._phase_scan(store, path, sha, 37, 1000)
+
+
+class _Clock:
+    """A clock that says five minutes have gone by at every look, so the
+    checkpoint by the clock is taken wherever the scan asks for it."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        self.now += 301.0
+        return self.now
+
+
+def test_the_checkpoints_by_the_clock_are_ones_a_resume_can_start_from(
+        tmp, monkeypatch):
+    rnd = random.Random(73)
+    took = {"fr": False, "fs": False}
+    for trial in range(120):
+        slab_rows = rnd.choice((1, 2, 3, 7, 64))
+        # firstreveal: the cursor counts the keys read, and the runs named
+        # so far hold every row wanted among them.
+        sealed_to = rnd.choice((0, rnd.randrange(300), 65535))
+        kpath = os.path.join(tmp, f"ck{trial}.bin")
+        n, ksha = _keys_file(kpath, rnd, rnd.randrange(1, 90), sealed_to)
+        with open(kpath, "rb") as f:
+            kblob = f.read()
+        st = {"keys_pos": 0, "run_seq": 0, "sealed_to": sealed_to}
+        whole = _ScanStore(dict(st))
+        _reference_firstreveal_scan(whole, kpath, ksha, 1 << 30)
+        b = _ScanStore(dict(st))
+        monkeypatch.setattr(fr, "SCAN_SLAB", fr.KEYS_REC * slab_rows)
+        monkeypatch.setattr(fr, "time", _Clock())
+        fr._phase_scan(b, kpath, ksha, 1 << 30)
+        monkeypatch.undo()
+        assert _scan_rows(b) == _scan_rows(whole), trial
+        assert b.state["keys_pos"] == n, trial
+        for mid in b.states[:-1]:
+            took["fr"] = True
+            head = os.path.join(tmp, "khead.bin")
+            with open(head, "wb") as f:
+                f.write(kblob[:mid["keys_pos"] * fr.KEYS_REC])
+            want = _ScanStore(dict(st))
+            _reference_firstreveal_scan(want, head, None, 1 << 30)
+            assert _scan_rows(b, mid["run_seq"]) == _scan_rows(want), trial
+            # ... and the scan resumed from there ends where it ended.
+            c = _ScanStore(dict(mid))
+            monkeypatch.setattr(fr, "SCAN_SLAB", fr.KEYS_REC * slab_rows)
+            fr._phase_scan(c, kpath, ksha, 1 << 30)
+            monkeypatch.undo()
+            assert sorted(_scan_rows(b, mid["run_seq"]) + _scan_rows(c)) \
+                == _scan_rows(whole), trial
+
+        # firstspend: the cursor on the first row of a lock.
+        emit_from = rnd.choice((0, rnd.randrange(300), 1 << 20))
+        hpath = os.path.join(tmp, f"ch{trial}.bin")
+        rows, hsha = _history_file(hpath, rnd, rnd.randrange(1, 150),
+                                   emit_from, 37)
+        st = {"hist_pos": 0, "run_seq": 0, "emit_from": emit_from}
+        whole = _ScanStore(dict(st))
+        _reference_firstspend_scan(whole, hpath, hsha, 37, 1 << 30)
+        b = _ScanStore(dict(st))
+        monkeypatch.setattr(fsp, "SCAN_SLAB", 37 * slab_rows)
+        monkeypatch.setattr(fsp, "time", _Clock())
+        fsp._phase_scan(b, hpath, hsha, 37, 1 << 30)
+        monkeypatch.undo()
+        assert _scan_rows(b) == _scan_rows(whole), trial
+        for mid in b.states[:-1]:
+            took["fs"] = True
+            pos = mid["hist_pos"]
+            assert pos in (0, len(rows)) \
+                or rows[pos][:20] != rows[pos - 1][:20], trial
+            head = os.path.join(tmp, "hhead.bin")
+            with open(head, "wb") as f:
+                f.write(b"".join(rows[:pos]))
+            want = _ScanStore(dict(st))
+            _reference_firstspend_scan(want, head, None, 37, 1 << 30)
+            assert _scan_rows(b, mid["run_seq"]) == _scan_rows(want), trial
+            c = _ScanStore(dict(mid))
+            monkeypatch.setattr(fsp, "SCAN_SLAB", 37 * slab_rows)
+            fsp._phase_scan(c, hpath, hsha, 37, 1 << 30)
+            monkeypatch.undo()
+            assert sorted(_scan_rows(b, mid["run_seq"]) + _scan_rows(c)) \
+                == _scan_rows(whole), trial
+    assert took["fr"] and took["fs"]

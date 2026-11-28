@@ -287,8 +287,9 @@ highest height taken a byte column at a time, the repeated points found by
 setting the point columns against themselves moved one row down (132 s in a
 prototype). The scan of `firstreveal` read every key of the archive to keep
 the ones above its sealed height (278 s on an append); it now asks the height
-column, and writes the same rows in the same runs with the same cursor at
-every checkpoint (27 s in a prototype; on a first build, where every key is
+column, and writes the same rows; a checkpoint called by the count of rows
+cuts the same run and leaves the same cursor, one called by the clock waits
+for the end of the slab (27 s in a prototype; on a first build, where every key is
 kept, about three quarters of the loop's time on synthetic files). The join of
 `resolve` stepped over the whole resolver a record at a time to find the txids
 of a day's spends (118 s); it now reads the resolver by slabs, looks for each
