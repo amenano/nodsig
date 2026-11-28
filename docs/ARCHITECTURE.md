@@ -289,7 +289,12 @@ prototype). The scan of `firstreveal` read every key of the archive to keep
 the ones above its sealed height (278 s on an append); it now asks the height
 column, and writes the same rows in the same runs with the same cursor at
 every checkpoint (27 s in a prototype; on a first build, where every key is
-kept, about three quarters of the loop's time on synthetic files). Nothing
+kept, about three quarters of the loop's time on synthetic files). The join of
+`resolve` stepped over the whole resolver a record at a time to find the txids
+of a day's spends (118 s); it now reads the resolver by slabs, looks for each
+txid in a short window past the last one found and bisects the rest of the
+slab when the window misses (37 s in a prototype; parity with the loop on a
+first build, where the next txid spent is a few records on). Nothing
 moves in the
 formats: the bytes, digests and counts are the loops' own, which the suite pins
 against references written the old way, on random records with slabs small

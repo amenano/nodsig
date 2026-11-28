@@ -305,6 +305,9 @@ POSITIONAL = {"blocks": BLOCK_REC, "txids": TXID_REC,
 # compares; the step is chosen so one bucket is ~40 KB — one network
 # round-trip on a NAS-mounted index.
 MERGED = {"txid_index": (RESOLVER_REC, 32, 1024)}
+# resolve looks for the next txid spent this far past the last one found,
+# before it bisects the rest of the slab.
+RESOLVE_WINDOW = 64 * RESOLVER_REC
 
 # The THIRD category, which the two above cannot express. These are
 # generation-committed like a merged file (written whole at every fusion
@@ -568,12 +571,39 @@ def _phase_scan(graph_dir, store, end_height, flush_records,
 # Phase 3: resolve — the streaming merge-join
 # ---------------------------------------------------------------------------
 
+class _SlabTxids:
+    """The txids of a slab of resolver records as a sequence, for
+    bisect: no list of a million keys is made, a probe slices one."""
+
+    def __init__(self, slab):
+        self.slab = slab
+        self.n = len(slab) // RESOLVER_REC
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, i):
+        o = i * RESOLVER_REC
+        return self.slab[o:o + 32]
+
+
 def resolve_join(spends, resolver, tolerate_unresolved, totals):
     """The join that unlocks the three questions, as a pure generator:
     two streams sorted on the same key — raw spends by (prev_txid,
-    vout), the resolver by txid — fused by looking at the front card
-    of each. Linear, no random access: this is "sort in pieces, then
-    fuse" applied to a join.
+    vout), the resolver by txid — fused by walking both forward.
+    Linear, no random access to the files: this is "sort in pieces,
+    then fuse" applied to a join.
+
+    `resolver` yields SLABS of whole resolver records (a single record
+    is a slab). The join does not step over the resolver a record at a
+    time: a spend's txid is looked for in a short window past the last
+    one found (`RESOLVE_WINDOW`: on a first build the next txid spent is
+    a few records on), and by bisection in the rest of the slab when
+    the window does not hold it (on an append the spends are a
+    handful against the whole resolver, and nearly every slab is
+    stepped over whole). What is yielded, counted and refused is what
+    the per-record join yielded, counted and refused, which the suite
+    pins.
 
     Yields 10-byte spend records (spent ordinal, spender ordinal), in
     prevout order — the caller re-sorts them by spent ordinal, which
@@ -583,40 +613,66 @@ def resolve_join(spends, resolver, tolerate_unresolved, totals):
     count, cannot happen in a complete honest graph: both stop the
     build unless explicitly tolerated (and even then the vout
     overflow, which can only be corruption, still stops it)."""
-    r_iter = iter(resolver)
-    r = next(r_iter, None)
+    def unknown(ptxid):
+        totals["unresolved_spends"] += 1
+        if not tolerate_unresolved:
+            raise OutpointError(
+                f"input spends unknown txid "
+                f"{bytes(ptxid)[::-1].hex()} — the graph does not "
+                "contain the whole history below this height "
+                "(corrupt or partial graph); --tolerate-"
+                "unresolved only for deliberately partial data")
+
+    spends = iter(spends)
+    s = next(spends, None)
     cached_txid = None
     first_out = n_out = 0
-    for s in spends:
-        ptxid = s[:32]
-        if ptxid != cached_txid:
-            while r is not None and r[:32] < ptxid:
-                r = next(r_iter, None)
-            if r is None or r[:32] > ptxid:
-                totals["unresolved_spends"] += 1
-                if tolerate_unresolved:
-                    continue
+    # The resolver's digest is checked by its reader only past the last
+    # slab; the last spend rarely names the last txid, so the walk goes
+    # on to the end of the resolver even when no spend is left.
+    for slab in resolver:
+        if s is None or not slab:
+            continue
+        size = len(slab)
+        last = slab[size - RESOLVER_REC:size - RESOLVER_REC + 32]
+        txids = None
+        pos = 0                         # byte offset: nothing wanted before
+        while s is not None:
+            ptxid = s[:32]
+            if ptxid != cached_txid:
+                if ptxid > last:
+                    break               # a later slab holds it, or none
+                # In the window, a match that does not begin a record is
+                # the tail of one txid and the head of the next fields.
+                o = slab.find(ptxid, pos, pos + RESOLVE_WINDOW)
+                while o >= 0 and o % RESOLVER_REC:
+                    o = slab.find(ptxid, o + 1, pos + RESOLVE_WINDOW)
+                if o < 0:
+                    if txids is None:
+                        txids = _SlabTxids(slab)
+                    o = bisect.bisect_left(
+                        txids, ptxid, pos // RESOLVER_REC) * RESOLVER_REC
+                    pos = o
+                    if o == size or slab[o:o + 32] != ptxid:
+                        unknown(ptxid)
+                        s = next(spends, None)
+                        continue
+                pos = o
+                cached_txid = ptxid
+                first_out = int.from_bytes(slab[o + 32:o + 37], "big")
+                n_out = int.from_bytes(slab[o + 37:o + 40], "big")
+            vout = int.from_bytes(s[32:36], "big")
+            if vout >= n_out:
                 raise OutpointError(
-                    f"input spends unknown txid "
-                    f"{ptxid[::-1].hex()} — the graph does not "
-                    "contain the whole history below this height "
-                    "(corrupt or partial graph); --tolerate-"
-                    "unresolved only for deliberately partial data")
-            cached_txid = ptxid
-            first_out = int.from_bytes(r[32:37], "big")
-            n_out = int.from_bytes(r[37:40], "big")
-        vout = int.from_bytes(s[32:36], "big")
-        if vout >= n_out:
-            raise OutpointError(
-                f"input spends {ptxid[::-1].hex()}:{vout} but that tx "
-                f"has {n_out} outputs — corrupt graph")
-        yield (first_out + vout).to_bytes(ORD, "big") + s[36:41]
-    # The resolver's digest is checked by its reader only at the end of
-    # the file; the last spend rarely names the last txid, so without
-    # this the tail was never read and the sha never compared. The
-    # tail is sequential and already paid for in the worst case.
-    for _ in r_iter:
-        pass
+                    f"input spends {bytes(ptxid)[::-1].hex()}:{vout} but "
+                    f"that tx has {n_out} outputs — corrupt graph")
+            yield (first_out + vout).to_bytes(ORD, "big") + s[36:41]
+            s = next(spends, None)
+    # Spends left when the resolver is over name txids past its last
+    # (one equal to the last txid found was settled in the loop).
+    while s is not None:
+        unknown(s[:32])
+        s = next(spends, None)
 
 
 def _phase_resolve(store, flush_records, tolerate_unresolved):
@@ -626,8 +682,9 @@ def _phase_resolve(store, flush_records, tolerate_unresolved):
     slab = budgeted_slab(len(raw) + 1)
     spends = heapq.merge(*[store.read(p, RAWSPEND_REC, sha, slab)
                            for p, sha in raw])
-    resolver = store.read(store.path(entry["file"]),
-                          RESOLVER_REC, entry["sha256"], slab)
+    resolver = read_checked_slabs(store.path(entry["file"]), RESOLVER_REC,
+                                  entry["sha256"], slab,
+                                  error=OutpointError)
 
     totals = {"unresolved_spends": 0}
     new_runs = []

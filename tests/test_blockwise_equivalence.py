@@ -1044,3 +1044,131 @@ def test_the_firstreveal_scan_still_proves_the_keys(tmp):
     store = _ScanStore({"keys_pos": 0, "run_seq": 0, "sealed_to": 1000})
     with pytest.raises(fr.FirstRevealError, match="sha256"):
         fr._phase_scan(store, path, sha, 1000)
+
+
+# ---------------------------------------------------------------------------
+# The join of resolve: raw spends against the resolver, read by slabs.
+# ---------------------------------------------------------------------------
+
+def _reference_resolve_join(spends, resolver, tolerate_unresolved, totals):
+    """outpoint_index.resolve_join's per-record loop as it was (v3.4.6):
+    the resolver one record at a time."""
+    r_iter = iter(resolver)
+    r = next(r_iter, None)
+    cached_txid = None
+    first_out = n_out = 0
+    for s in spends:
+        ptxid = s[:32]
+        if ptxid != cached_txid:
+            while r is not None and r[:32] < ptxid:
+                r = next(r_iter, None)
+            if r is None or r[:32] > ptxid:
+                totals["unresolved_spends"] += 1
+                if tolerate_unresolved:
+                    continue
+                raise oi.OutpointError("unknown txid")
+            cached_txid = ptxid
+            first_out = int.from_bytes(r[32:37], "big")
+            n_out = int.from_bytes(r[37:40], "big")
+        vout = int.from_bytes(s[32:36], "big")
+        if vout >= n_out:
+            raise oi.OutpointError("vout past the output count")
+        yield (first_out + vout).to_bytes(ORD, "big") + s[36:41]
+    for _ in r_iter:
+        pass
+
+
+def _join_world(rnd):
+    """A resolver and raw spends sorted as the build sorts them: spends
+    of txids the resolver holds (one or many each, dense or sparse),
+    and, when asked, of txids it does not: below its first, between two
+    of its own, a bit apart from one, above its last."""
+    n = rnd.randrange(1, 70)
+    txids = sorted({rnd.randbytes(1) * rnd.choice((1, 32)) + rnd.randbytes(31)
+                    for _ in range(n)})
+    txids = sorted({t[:32] for t in txids})
+    rows, first = [], rnd.randrange(1 << 30)
+    for t in txids:
+        n_out = rnd.randrange(1, 5)
+        rows.append(t + o5(first) + n_out.to_bytes(3, "big"))
+        first += n_out
+    spends = []
+    density = rnd.choice((0.05, 0.5, 3.0))
+    for _ in range(int(len(rows) * density) + rnd.randrange(3)):
+        r = rnd.choice(rows)
+        spends.append(r[:32]
+                      + rnd.randrange(int.from_bytes(r[37:40], "big"))
+                      .to_bytes(4, "big") + o5(rnd.randrange(1 << 40)))
+    kind = rnd.choice(("clean", "clean", "strangers", "bad vout"))
+    if kind == "strangers":
+        held = set(txids)
+        for _ in range(rnd.randrange(1, 6)):
+            t = rnd.choice((bytes(32), b"\xff" * 32, rnd.randbytes(32),
+                            txids[0][:-1] + bytes([txids[0][-1] ^ 1]),
+                            rnd.choice(txids)[:5] + rnd.randbytes(27)))
+            if t not in held:
+                for _ in range(rnd.randrange(1, 3)):
+                    spends.append(t + (0).to_bytes(4, "big")
+                                  + o5(rnd.randrange(1 << 40)))
+    if kind == "bad vout":
+        r = rnd.choice(rows)
+        spends.append(r[:32] + r[37:40].rjust(4, b"\x00") + o5(7))
+    spends.sort()
+    return rows, spends, kind
+
+
+def _join_outcome(join, spends, resolver, tolerate):
+    """What a join yields before it ends or refuses, how it ended, what
+    it counted, and whether it read its resolver to the end."""
+    totals = {"unresolved_spends": 0}
+    drained = [False]
+
+    def source():
+        yield from resolver
+        drained[0] = True
+
+    out, ended = [], "end"
+    try:
+        for rec in join(iter(spends), source(), tolerate, totals):
+            out.append(bytes(rec))
+    except oi.OutpointError as e:
+        ended = "vout" if "output" in str(e) else "unknown"
+    return out, ended, totals, drained[0]
+
+
+def test_the_join_by_slabs_yields_what_the_record_join_yielded(monkeypatch):
+    rnd = random.Random(61)
+    seen = set()
+    for trial in range(1500):
+        rows, spends, kind = _join_world(rnd)
+        tolerate = rnd.random() < 0.5
+        want = _join_outcome(_reference_resolve_join, spends, rows, tolerate)
+        k = rnd.choice((1, 2, 3, 7, 64, 1000))
+        slabs = [b"".join(rows[i:i + k]) for i in range(0, len(rows), k)]
+        if trial % 2:
+            slabs = [bytearray(b) for b in slabs]
+        monkeypatch.setattr(oi, "RESOLVE_WINDOW",
+                            TXID * rnd.choice((1, 2, 5, 64)))
+        got = _join_outcome(oi.resolve_join, spends, slabs, tolerate)
+        monkeypatch.undo()
+        assert got == want, (trial, kind, tolerate, k)
+        seen.add((kind, want[1], tolerate))
+    for case in (("clean", "end", False), ("strangers", "end", True),
+                 ("strangers", "unknown", False), ("bad vout", "vout", True),
+                 ("bad vout", "vout", False)):
+        assert case in seen, case
+
+
+def test_the_join_by_slabs_is_not_fooled_by_a_txid_across_two_records():
+    # The 32 bytes a spend names, found where no record begins: the tail
+    # of one record and the head of the next. It is not a txid held.
+    a = b"\x01" * 32 + o5(0) + (1).to_bytes(3, "big")
+    b = b"\x05" * 32 + o5(1) + (1).to_bytes(3, "big")
+    slab = a + b
+    ghost = slab[8:40]
+    assert ghost not in (a[:32], b[:32]) and slab.find(ghost) == 8
+    spend = ghost + (0).to_bytes(4, "big") + o5(9)
+    totals = {"unresolved_spends": 0}
+    assert list(oi.resolve_join(iter([spend]), iter([slab]), True,
+                                totals)) == []
+    assert totals["unresolved_spends"] == 1
