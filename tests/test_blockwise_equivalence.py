@@ -41,6 +41,7 @@ import tempfile
 import pytest
 
 from nodsig import columns as co
+from nodsig import nonces as nn
 from nodsig import outpoint_index as oi
 from nodsig.genstore import GenStore
 from nodsig.recio import budgeted_slab, read_checked_slabs, read_fixed
@@ -130,6 +131,30 @@ def test_columns_answer_what_the_loops_answer():
                          for k in keys)
         assert co.adjacent_differ(kslab, pre, width, rec, n) == sum(
             1 for i in range(1, n) if keys[i] != keys[i - 1])
+        assert list(co.same_as_before(kslab, pre, width, rec, n)) == [
+            1 if i and keys[i] == keys[i - 1] else 0 for i in range(n)]
+
+        assert co.field_max(slab, pre, width, rec, n) == max(
+            int.from_bytes(f, "big") for f in fields)
+
+
+def test_the_largest_field_is_the_one_a_loop_finds():
+    # A row left behind on an early byte must stay behind when the best
+    # rows hold a zero on the next one: (1,0,0) beats (0,0,7).
+    assert co.field_max(bytes((1, 0, 0, 0, 0, 7)), 0, 3, 3, 2) == 0x010000
+    assert co.field_max(b"", 0, 3, 3, 0) == 0
+    rnd = random.Random(20261128)
+    for trial in range(2000):
+        width = rnd.randrange(1, 6)
+        pre, post = rnd.randrange(3), rnd.randrange(3)
+        n = rnd.randrange(1, 12)
+        # Bytes from a tiny alphabet, zero included: ties on every byte.
+        fields = [bytes(rnd.choice((0, 0, 1, 2, 255)) for _ in range(width))
+                  for _ in range(n)]
+        slab = b"".join(rnd.randbytes(pre) + f + rnd.randbytes(post)
+                        for f in fields)
+        assert co.field_max(slab, pre, width, pre + width + post, n) == max(
+            int.from_bytes(f, "big") for f in fields), trial
 
 
 # ---------------------------------------------------------------------------
@@ -793,3 +818,106 @@ def test_the_resolver_rewind_still_proves_the_resolver(tmp):
     with pytest.raises(oi.OutpointError):
         store.fuse("txid_index", (TXID, 32, 4), "txids", dedup="last",
                    sift_slab=oi._txid_rewind_sift(1000))
+
+
+# ---------------------------------------------------------------------------
+# The tallies of the nonce census: six numbers of the fused file.
+# ---------------------------------------------------------------------------
+
+def _reference_tallies(records):
+    """nonces._tallies' per-record loop as it was (v3.4.6)."""
+    ecdsa = schnorr = n = 0
+    groups = sightings = 0
+    top = 0
+    in_run = 0
+    last = None
+    for rec in records:
+        n += 1
+        flags = rec[nn.REC - 1]
+        if flags & nn.FLAG_ECDSA:
+            ecdsa += 1
+        if flags & nn.FLAG_SCHNORR:
+            schnorr += 1
+        h = int.from_bytes(rec[nn.POINT_LEN:nn.POINT_LEN + nn.HEIGHT_BYTES],
+                           "big")
+        if h > top:
+            top = h
+        point = rec[:nn.POINT_LEN]
+        if point == last:
+            sightings += 1
+            if in_run == 0:
+                groups += 1
+            in_run += 1
+        else:
+            in_run = 0
+            last = point
+    return {"records": n, "ecdsa": ecdsa, "schnorr": schnorr,
+            "repeated_points": groups, "repeat_sightings": sightings,
+            "highest_height": top}
+
+
+def _census(d, records):
+    os.makedirs(d, exist_ok=True)
+    blob = b"".join(records)
+    with open(os.path.join(d, "nonces_g0001.bin"), "wb") as f:
+        f.write(blob)
+    state = {"files": {nn.LOGICAL: {
+        "file": "nonces_g0001.bin", "records": len(records),
+        "sha256": hashlib.sha256(blob).hexdigest()}}}
+    return state
+
+
+def _census_records(rnd, n):
+    """Sorted records with points that repeat (runs of every length, so
+    that they open, go on and close across slab boundaries), heights on
+    the byte boundaries, and every value of the flags byte."""
+    pool = [rnd.randbytes(nn.POINT_LEN)
+            for _ in range(max(1, n // rnd.choice((1, 2, 5, 30))))]
+    if rnd.random() < 0.3:
+        pool += [pool[0][:-1] + bytes([pool[0][-1] ^ 1]),   # one bit apart
+                 bytes(nn.POINT_LEN), b"\xff" * nn.POINT_LEN]
+    heights = (0, 1, 255, 256, 65535, 65536, (1 << 24) - 1)
+    out = []
+    for _ in range(n):
+        h = rnd.choice((rnd.choice(heights), rnd.randrange(1 << 24),
+                        rnd.randrange(300)))
+        out.append(rnd.choice(pool) + h.to_bytes(nn.HEIGHT_BYTES, "big")
+                   + bytes([rnd.randrange(256)]))
+    out.sort()
+    return out
+
+
+def test_the_tallies_count_what_the_record_loop_counted(tmp, monkeypatch):
+    rnd = random.Random(53)
+    repeats = False
+    for trial in range(400):
+        records = _census_records(rnd, rnd.randrange(1, 90))
+        d = os.path.join(tmp, f"n{trial}")
+        state = _census(d, records)
+        monkeypatch.setattr(nn, "TALLY_SLAB",
+                            nn.REC * rnd.choice((1, 2, 3, 7, 64, 1000)))
+        got = nn._tallies(d, state)
+        monkeypatch.undo()
+        want = _reference_tallies(records)
+        assert got == want, trial
+        repeats = repeats or want["repeated_points"] > 1
+    assert repeats
+
+
+def test_the_tallies_of_nothing_are_zeros(tmp):
+    d = os.path.join(tmp, "empty")
+    assert nn._tallies(d, _census(d, [])) == _reference_tallies([])
+    assert nn._tallies(d, {"files": {}}) == _reference_tallies([])
+
+
+def test_the_tallies_still_prove_the_census(tmp):
+    records = _census_records(random.Random(7), 50)
+    d = os.path.join(tmp, "bad")
+    state = _census(d, records)
+    with open(os.path.join(d, "nonces_g0001.bin"), "r+b") as f:
+        f.seek(nn.REC * 20 + 3)
+        byte = f.read(1)
+        f.seek(nn.REC * 20 + 3)
+        f.write(bytes([byte[0] ^ 1]))
+    with pytest.raises(nn.NonceError, match="sha256"):
+        nn._tallies(d, state)

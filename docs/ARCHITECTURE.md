@@ -280,7 +280,12 @@ a column test singles out are looked at one by one. Prototypes of these roads,
 measured on the same files, took 36, 25, 310, 22 and 421 s. The index's rewind
 sifted `txid_index` one record at a time as well (367 s); it now drops the
 records of the blocks taken away by the same column test, a slab at a time
-(132 s in a prototype on the same file). Nothing moves in the
+(132 s in a prototype on the same file). The fusion of the nonce census
+recounted its six tallies one record at a time (803 s of a 921 s fusion); they
+are now asked of columns too: the flag bits counted on the flags column, the
+highest height taken a byte column at a time, the repeated points found by
+setting the point columns against themselves moved one row down (132 s in a
+prototype). Nothing moves in the
 formats: the bytes, digests and counts are the loops' own, which the suite pins
 against references written the old way, on random records with slabs small
 enough that every case falls across a boundary. A first build, where nearly

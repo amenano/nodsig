@@ -117,7 +117,9 @@ from nodsig.artifact import (WallClock, make_identity, producer,
                              seal_manifest, verify_sealed)
 from nodsig.blockparse import scriptsig_pushes
 from nodsig.genstore import GenStore, new_state_fields
-from nodsig.recio import (atomic_json, checked_name, locked, read_fixed,
+from nodsig.columns import field_max, same_as_before
+from nodsig.recio import (IO_CHUNK, atomic_json, checked_name, locked,
+                          read_checked_slabs, read_fixed,
                           read_json, reserve_descriptors)
 from nodsig.recsort import SortedFile
 
@@ -221,6 +223,12 @@ LADDER_EVERY = 4096
 # logical name → (record width, key length, step). Declared once, so the
 # seal and the audit cannot drift apart and raise a false alarm.
 LADDERS = {LOGICAL: (REC, POINT_LEN, LADDER_EVERY)}
+
+# The tallies walk the fused file by slabs of this many bytes, and count
+# the two schemes on the flags column with these tables.
+TALLY_SLAB = IO_CHUNK
+_HAS_ECDSA = bytes(1 if v & FLAG_ECDSA else 0 for v in range(256))
+_HAS_SCHNORR = bytes(1 if v & FLAG_SCHNORR else 0 for v in range(256))
 
 # The sighash byte a 65-byte BIP 340 signature may carry. The 64-byte
 # form means "default" and carries none; 0x00 is explicitly forbidden in
@@ -986,31 +994,49 @@ def _tallies(nonces_dir, state):
     lives in `build` and not in the identity. Recomputing it at every
     seal is what makes a rewound artifact's manifest equal to a fresh
     build's, instead of carrying counters from a scan that covered more.
+
+    The file is walked by slabs and the six numbers are asked of byte
+    columns (`columns.py`): the flag bits counted on the flags column,
+    the highest height taken a byte column at a time, the repeats found
+    by setting the point columns against themselves moved one row down.
+    The sha is checked as the slabs go past. The per-record loop this
+    replaced was most of a fusion's time on the 2026 chain (803 s of
+    921); the suite pins the two to the same numbers.
     """
+    entry = _merged_entry(state)
     ecdsa = schnorr = records = 0
     groups = sightings = 0
     top = 0
-    in_run = 0
-    last = None
-    for rec in iter_records(nonces_dir, state):
-        records += 1
-        flags = rec_flags(rec)
-        if flags & FLAG_ECDSA:
-            ecdsa += 1
-        if flags & FLAG_SCHNORR:
-            schnorr += 1
-        h = rec_height(rec)
+    if entry is None:
+        return {"records": 0, "ecdsa": 0, "schnorr": 0,
+                "repeated_points": 0, "repeat_sightings": 0,
+                "highest_height": 0}
+    path = os.path.join(nonces_dir, checked_name(entry["file"], NonceError))
+    last_point = None           # the point of the last row of the slab before
+    last_same = 0               # whether that row was a sighting
+    for slab in read_checked_slabs(path, REC, entry["sha256"], TALLY_SLAB,
+                                   error=NonceError):
+        n = len(slab) // REC
+        records += n
+        flags = slab[REC - 1::REC]
+        ecdsa += flags.translate(_HAS_ECDSA).count(1)
+        schnorr += flags.translate(_HAS_SCHNORR).count(1)
+        h = field_max(slab, POINT_LEN, HEIGHT_BYTES, REC, n)
         if h > top:
             top = h
-        point = rec_point(rec)
-        if point == last:
-            sightings += 1
-            if in_run == 0:
-                groups += 1
-            in_run += 1
-        else:
-            in_run = 0
-            last = point
+        # A row is a SIGHTING when its point is the point of the row
+        # before it; a repeated point is a run of sightings, counted
+        # where the run begins. Row 0 looks at the slab before.
+        same = bytearray(same_as_before(slab, 0, POINT_LEN, REC, n))
+        if last_point is not None and slab[:POINT_LEN] == last_point:
+            same[0] = 1
+        bits = int.from_bytes(same, "big")
+        sightings += bits.bit_count()
+        groups += (bits & ~(bits >> 8)).bit_count()
+        if same[0] and last_same:
+            groups -= 1         # the run began in the slab before
+        last_same = same[-1]
+        last_point = bytes(slab[(n - 1) * REC:(n - 1) * REC + POINT_LEN])
     return {"records": records, "ecdsa": ecdsa, "schnorr": schnorr,
             "repeated_points": groups, "repeat_sightings": sightings,
             "highest_height": top}

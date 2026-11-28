@@ -179,3 +179,45 @@ def adjacent_differ(slab, off, width, rec, n):
         diff |= col ^ (col >> 8)
     # The top byte is row 0 against nothing.
     return (n - 1) - diff.to_bytes(n, "big")[1:].count(0)
+
+
+ZERO_01 = bytes([1] + [0] * 255)
+
+
+def same_as_before(slab, off, width, rec, n):
+    """The rows that equal the row before them on the `width` bytes at
+    `off`, as a flag string (row 0 answers no: it has no row before it
+    in this slab, and the caller settles it against the slab before)."""
+    if not n:
+        return b""
+    diff = 0
+    for c in range(off, off + width):
+        col = column(slab, c, rec)
+        diff |= col ^ (col >> 8)
+    return b"\x00" + diff.to_bytes(n, "big")[1:].translate(ZERO_01)
+
+
+@lru_cache(maxsize=256)
+def _equal_ff(value):
+    return bytes(255 if v == value else 0 for v in range(256))
+
+
+def field_max(slab, off, width, rec, n):
+    """The largest big-endian `width`-byte field at `off` over the n
+    rows of `slab` (0 for no rows): the largest first byte, then the
+    largest second byte among the rows that hold it, and so on, each
+    step one pass over a column and none over the rows."""
+    if not n:
+        return 0
+    top = 0
+    keep = None                 # 0xFF per row still level with the best
+    for c in range(off, off + width):
+        col = slab[c::rec]
+        if keep is not None:
+            col = (int.from_bytes(col, "big") & keep).to_bytes(n, "big")
+        best = max(col)
+        top = (top << 8) | best
+        if c + 1 < off + width:
+            level = int.from_bytes(col.translate(_equal_ff(best)), "big")
+            keep = level if keep is None else level & keep
+    return top
