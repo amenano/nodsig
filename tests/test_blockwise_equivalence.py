@@ -33,6 +33,7 @@ the new roads on synthetic chains.
 
 import hashlib
 import heapq
+import json
 import os
 import random
 import shutil
@@ -42,6 +43,7 @@ import pytest
 
 from nodsig import columns as co
 from nodsig import firstreveal as fr
+from nodsig import graphemit as ge
 from nodsig import nonces as nn
 from nodsig import outpoint_index as oi
 from nodsig.genstore import GenStore
@@ -1172,3 +1174,50 @@ def test_the_join_by_slabs_is_not_fooled_by_a_txid_across_two_records():
     assert list(oi.resolve_join(iter([spend]), iter([slab]), True,
                                 totals)) == []
     assert totals["unresolved_spends"] == 1
+
+
+# ---------------------------------------------------------------------------
+# The graph's stream digest, its two hashes side by side.
+# ---------------------------------------------------------------------------
+
+def _graph_of(d, blobs):
+    os.makedirs(os.path.join(d, ge.RUNS_DIR))
+    runs = []
+    for i, blob in enumerate(blobs):
+        name = f"run_{i:06d}.bin"
+        with open(os.path.join(d, ge.RUNS_DIR, name), "wb") as f:
+            f.write(blob)
+        runs.append({"name": name, "sha256": hashlib.sha256(blob).hexdigest()})
+    with open(os.path.join(d, ge.STATE_NAME), "w") as f:
+        json.dump({"format": ge.FORMAT_TAG, "runs": runs}, f)
+    return runs
+
+
+def test_the_stream_digest_is_the_digest_of_the_runs_end_to_end(
+        tmp, monkeypatch):
+    rnd = random.Random(67)
+    for trial in range(60):
+        chunk = rnd.choice((1, 2, 7, 64, 1 << 20))
+        blobs = [rnd.randbytes(rnd.choice((0, 1, chunk, chunk + 1,
+                                           rnd.randrange(400))))
+                 for _ in range(rnd.randrange(1, 9))]
+        d = os.path.join(tmp, f"g{trial}")
+        _graph_of(d, blobs)
+        monkeypatch.setattr(ge, "FP_CHUNK", chunk)
+        got, state = ge.stream_digest(d)
+        monkeypatch.undo()
+        assert got == hashlib.sha256(b"".join(blobs)).hexdigest(), trial
+        assert len(state["runs"]) == len(blobs)
+
+
+@pytest.mark.parametrize("which", [0, 1, 2])
+def test_the_stream_digest_still_proves_every_run(tmp, monkeypatch, which):
+    blobs = [random.Random(k).randbytes(300) for k in range(3)]
+    d = os.path.join(tmp, "g")
+    runs = _graph_of(d, blobs)
+    with open(os.path.join(d, ge.RUNS_DIR, runs[which]["name"]), "r+b") as f:
+        f.seek(150)
+        f.write(bytes([blobs[which][150] ^ 1]))
+    monkeypatch.setattr(ge, "FP_CHUNK", 64)
+    with pytest.raises(ge.GraphError, match="sha256"):
+        ge.stream_digest(d)

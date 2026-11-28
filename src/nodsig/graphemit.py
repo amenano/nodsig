@@ -120,6 +120,7 @@ import hashlib
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 from nodsig import home
 from nodsig.artifact import (WallClock, identity_fingerprint,
@@ -131,6 +132,7 @@ STATE_NAME = "state.json"
 MANIFEST_NAME = "manifest.json"
 DIGEST_STATE_NAME = "graph-digest.json"
 RUNS_DIR = "runs"
+FP_CHUNK = 8 * 2**20        # the fingerprint hands pieces of this size over
 FORMAT_TAG = "graph-v2"
 
 # One format per major, read and written: an archive emitted under an
@@ -897,14 +899,30 @@ def stream_digest(graph_dir):
     compare across format versions when the question is whether the
     BYTES changed. The pass re-reads everything and re-checks every
     run's sha256, so it doubles as the integrity audit.
+
+    It uses two threads, and so up to two cores: the wall time is that
+    of one hash, the CPU time that of two.
     """
     state = _load_state(graph_dir)
     if not state["runs"]:
         raise GraphError("empty archive: nothing to fingerprint")
+    # Every byte is hashed twice: into its run's digest (by the reader,
+    # which proves the run) and into the stream's. The two do not wait
+    # for each other: while a second thread takes a piece into the
+    # stream digest, this one reads and proves the next (hashlib lets
+    # go of the interpreter while it works). One piece at a time is
+    # handed over, in order, so the stream is the runs end to end and
+    # no more than two pieces are ever held.
     digest = hashlib.sha256()
-    for run in state["runs"]:
-        for data in _run_bytes(graph_dir, run):
-            digest.update(data)
+    with ThreadPoolExecutor(1) as second:
+        pending = None
+        for run in state["runs"]:
+            for data in _run_bytes(graph_dir, run, FP_CHUNK):
+                if pending is not None:
+                    pending.result()
+                pending = second.submit(digest.update, data)
+        if pending is not None:
+            pending.result()
     return digest.hexdigest(), state
 
 

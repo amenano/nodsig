@@ -294,7 +294,11 @@ kept, about three quarters of the loop's time on synthetic files). The join of
 of a day's spends (118 s); it now reads the resolver by slabs, looks for each
 txid in a short window past the last one found and bisects the rest of the
 slab when the window misses (37 s in a prototype; parity with the loop on a
-first build, where the next txid spent is a few records on). Nothing
+first build, where the next txid spent is a few records on). The graph's
+fingerprint hashes every byte twice, into its run's digest and into the
+stream's: the two hashes now run side by side in two threads, so the pass
+takes the wall time of one (276 s to 160 s in a prototype) for the same CPU
+time, on two cores, and the fingerprint is the same number. Nothing
 moves in the
 formats: the bytes, digests and counts are the loops' own, which the suite pins
 against references written the old way, on random records with slabs small
