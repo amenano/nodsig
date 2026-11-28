@@ -21,6 +21,94 @@ contract, the **CLI** is convenience, and `reveal-archive-v2` inside a tool
 numbered 1.3.0 is not a discrepancy. Artifacts are identified by their
 fingerprint, never by a tag.
 
+## 3.4.7 (six more loops over whole files walk them by slabs and columns)
+
+A release of speed for an append and a rewind, with one refusal for an input
+that can only be corrupt: no format moves, no fingerprint moves, no command
+changes.
+
+3.4.6 took the slab road in the index and the derivatives. What was left of a
+one-day append of the 2026 chain was then measured the same way, and six more
+loops of Python over whole files came out of it. Each is now asked of byte
+columns, a slab at a time (`columns`, which gains `field_max` and
+`same_as_before`):
+
+| loop | on the 2026 chain | a prototype of the new road |
+|---|---|---|
+| the six tallies of the nonce census, recounted at every fusion | 803 s of a 921 s fusion | 132 s |
+| the scan of `firstspend` over `history` | 740 s | see below |
+| the rewind of `txid_index` in an index rewind | 367 s | 132 s |
+| the scan of `firstreveal` over the archive's keys | 278 s | 27 s |
+| the graph's fingerprint (two sha256 of every byte) | 276 s | 160 s of wall time, on two cores |
+| the join of `resolve` against the whole resolver | 118 s | 37 s |
+
+**What is measured, and what is not yet.** The times on the left are of 3.4.6
+on the full chain. The ones on the right are of prototypes on the same files,
+at the density of an append, and for two loops the road in this release is
+NOT that prototype: the first prototypes of the `firstspend` scan and of the
+`resolve` join won on an append and lost on a first build, where every record
+is wanted (3.3 and 2.3 times the loop's time on synthetic files). They were
+redrawn until one road held at both ends. On synthetic files of a few million
+records, on a laptop, against the loops of 3.4.6:
+
+| | first build | half-way | append |
+|---|---|---|---|
+| `firstspend` scan | 1.01 | 0.85 | 0.29 |
+| `resolve` join | 0.99-1.03 | 0.63 | 0.35 |
+| `firstreveal` scan | 0.77 | | 0.13 |
+
+(the new road's time over the loop's: below 1 is faster). None of the six
+roads has yet been timed on the full chain as released. A first build is not
+meant to be faster: the aim there was not to be slower.
+
+**The same bytes.** `tests/test_blockwise_equivalence.py` writes each replaced
+loop the old way and pins the new road to its rows, counts and refusals, with
+slabs of one record and up, thresholds on the byte boundaries, groups that
+cross a slab, and a resume from every state a scan writes on its way. An
+outside review ran its own comparisons of the six roads against the code of
+3.4.6, some 300,000 cases, and found no difference in bytes. What it did find
+is fixed or said here: an exception of the wrong kind in `firstspend` for a
+floor no spender can reach (a corrupt manifest), now the empty answer the loop
+gave; the cost of a txid the resolver does not hold (below); and two branches
+the suite did not reach, the checkpoints by the clock, which now have a test.
+
+**Four things do change, none of them in an artifact:**
+
+- **the graph's fingerprint uses two threads**, and so up to two cores, for
+  the wall time of one hash. The number is the same.
+- **the scans of `firstspend` and `firstreveal` cut their intermediate runs
+  elsewhere.** `firstspend` checkpoints at the end of a slab (still on the
+  first row of a lock); `firstreveal` does the same for the checkpoint its
+  clock calls. The runs are fused, so the tables are the same bytes; a scan
+  interrupted under 3.4.6 resumes under 3.4.7, and the other way round.
+- **a rewind of the index refuses two records with one txid** in a
+  `txid_index` generation its own fusion deduplicated (`OutpointError`, with a
+  count of the pairs). The old sift dropped one in silence. No fusion writes
+  such a file.
+- **`index build --tolerate-unresolved` pays more for each spend of a txid the
+  resolver does not hold**: about twice the loop's time on a synthetic file
+  where every spend is one. That flag is for deliberately partial data, and an
+  index built with it is not for publication.
+
+### Command line
+
+Nothing changed.
+
+### Formats
+
+Nothing changed, and no byte of a published artifact moves.
+
+### Do your artifacts still work?
+
+Yes, all of them, as they are, with the same fingerprints. An index that trips
+the new refusal was already corrupt under 3.4.6; the message says which file
+and asks for a rebuild.
+
+### Documentation
+
+`docs/ARCHITECTURE.md`, under step (2), says which loops took the slab road in
+this release, what each cost on the 2026 chain and what the prototypes took.
+
 ## 3.4.6 (the loops over whole files of an append walk them by slabs and columns)
 
 A release of speed, and three refusals for inputs that can only be corrupt:
