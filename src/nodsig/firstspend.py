@@ -29,8 +29,10 @@ from nodsig import home
 from nodsig.artifact import (WallClock, declared_parent, identity_fingerprint,
                              make_identity, producer, seal_manifest,
                              verify_sealed)
+from nodsig.columns import AtOrAbove, positions, same_as_before
 from nodsig.genstore import GenStore, new_state_fields
-from nodsig.recio import (atomic_json, checked_name, read_fixed, read_json,
+from nodsig.recio import (IO_CHUNK, atomic_json, checked_name,
+                          read_checked_slabs, read_fixed, read_json,
                           sha_file)
 from nodsig.recsort import SortedFile
 
@@ -45,6 +47,8 @@ FS_REC = ORD + 20                    # spender_tx | lock  = 25
 FS_KEY = ORD                         # searched by spender_tx
 FS_EVERY = 2048                      # ~51 KB bucket, in line with the others
 UNSPENT = 0                          # history's sentinel: never a real spender
+SCAN_SLAB = IO_CHUNK                 # the scan walks history by slabs of this
+_NOT = bytes([1, 0]) + bytes(254)    # a flag string turned over
 
 
 class FirstSpendError(RuntimeError):
@@ -219,26 +223,47 @@ def _phase_scan(store, hist_path, hist_sha, hist_rec, flush_records):
 
     Rows arrive grouped by lock. The minimum non-zero spender in a group
     is the lock's first spend; it is emitted when the group closes, or
-    nothing if every spend in it is the unspent sentinel. Checkpoints sit
-    on lock boundaries: `hist_pos` is the count of history records BEFORE
-    the open group, so a resume re-reads that group and never a closed one.
-    """
+    nothing if every spend in it is the unspent sentinel, or if it is
+    below `emit_from` (the previous generation already holds that row:
+    see run_build).
+
+    The file is walked by slabs, and what a slab is asked is asked of
+    byte columns (`columns.py`): where the groups begin (the lock
+    columns set against themselves moved one row down) and which rows
+    may hold a spender at or above `emit_from` (`AtOrAbove`, a
+    superset). A group of ONE row is settled without a step of its own:
+    the candidates among them are emitted together. A group of several
+    rows is looked at only if it holds a candidate, and then all of it,
+    because its first spend may be an older one. The group a slab's end
+    cuts is carried to the next slab as its lock and the least spender
+    seen so far. On an append nearly every group is stepped over; on a
+    first build every group is looked at, at about the speed of the
+    per-record loop this replaced. The rows are that loop's, which the
+    suite pins.
+
+    Checkpoints sit on lock boundaries, at the end of a slab: `hist_pos`
+    is the count of history records BEFORE the open group, so a resume
+    re-reads that group and never a closed one."""
     state = store.state
     store.make_runs_dir()
     buf = []
-    consumed = state["hist_pos"]         # records before the open group
-    seen_in_group = 0                    # records of the open group so far
-    cur_lock = None
-    cur_first = None
     # A table sealed by 1.x has no `emit_from`; it can only be appended
-    # to here, and an append sets it before the scan.
-    emit_from = state.get("emit_from", 0)
+    # to here, and an append sets it before the scan. A spender is never
+    # 0 (the unspent sentinel), so a floor of 0 and one of 1 are one.
+    floor = max(state.get("emit_from", 0), 1).to_bytes(ORD, "big")
+    above = AtOrAbove(floor)
+    sp = 20 + ORD                        # the spender's offset in a row
+    unspent = bytes(ORD)
 
-    def close_group():
-        # The group's minimum is its first spend; below `emit_from` the
-        # previous generation already holds the row (see run_build).
-        if cur_first is not None and cur_first >= emit_from:
-            buf.append(cur_first.to_bytes(ORD, "big") + cur_lock)
+    def close(group):
+        if group[1] is not None and group[1] >= floor:
+            buf.append(group[1] + group[0])
+
+    def least(slab, a, e):
+        """The least non-zero spender of rows [a, e), or None."""
+        live = [v for o in range(a * hist_rec + sp, e * hist_rec, hist_rec)
+                if (v := slab[o:o + ORD]) != unspent]
+        return min(live) if live else None
 
     def flush():
         if not buf:
@@ -248,44 +273,73 @@ def _phase_scan(store, hist_path, hist_sha, hist_rec, flush_records):
         store.write_run(name, LOGICAL, buf)
         buf.clear()
 
-    def checkpoint():
-        # Everything up to the open group is in a run and named by the
-        # state; the open group is not emitted, so the cursor points at
-        # its first record and a resume redoes only it.
-        flush()
-        state["hist_pos"] = consumed
-        store.write_state()
-
     # The sha is verified only on a full pass from the start; a resume
-    # seeks into the file, and read_fixed refuses to claim a whole-file
+    # seeks into the file, and the reader refuses to claim a whole-file
     # sha over a partial stream. The parent is sealed and immutable, so a
     # resumed cursor reads bytes that were checked when they were written.
     start = state["hist_pos"]
     expect = hist_sha if start == 0 else None
+    base = start                # records before the slab in hand
+    opened = start              # records before the open group
+    carried = None              # the open group: [lock, least spender]
     last_cp = time.monotonic()
-    for rec in read_fixed(hist_path, hist_rec, expect_sha=expect,
-                          start_record=start, error=FirstSpendError):
-        lock = rec[:20]
-        spender = int.from_bytes(rec[20 + ORD:20 + ORD + ORD], "big")
-        if lock != cur_lock:
-            if cur_lock is not None:
-                close_group()
-            # the group that just closed is now accounted for
-            consumed += seen_in_group
-            seen_in_group = 0
-            cur_lock, cur_first = lock, None
-            if len(buf) >= flush_records \
-                    or time.monotonic() - last_cp > 300:
-                checkpoint()
-                last_cp = time.monotonic()
-        seen_in_group += 1
-        if spender != UNSPENT and (cur_first is None or spender < cur_first):
-            cur_first = spender
-    if cur_lock is not None:
-        close_group()                    # the last open group
-    consumed += seen_in_group
+    for slab in read_checked_slabs(hist_path, hist_rec, expect, SCAN_SLAB,
+                                   start_record=start,
+                                   error=FirstSpendError):
+        n = len(slab) // hist_rec
+        same = bytearray(same_as_before(slab, 0, 20, hist_rec, n))
+        if carried is not None and slab[:20] == carried[0]:
+            same[0] = 1
+        same = bytes(same)
+        # The rows of the open group at the head of the slab.
+        b = same.find(0) if same[0] else 0
+        if b < 0:
+            b = n
+        if b:
+            m = least(slab, 0, b)
+            if m is not None and (carried[1] is None or m < carried[1]):
+                carried[1] = m
+        if b < n:
+            if carried is not None:
+                close(carried)
+            t = same.rfind(0)           # the slab's last group begins here
+            cand = above.flags(slab, sp, hist_rec, n)
+            wanted = int.from_bytes(cand, "big")
+            begins = int.from_bytes(same.translate(_NOT), "big")
+            # A row that begins a group and is followed by one that
+            # begins another is a group by itself (the slab's last row
+            # is followed by nothing here: it belongs to the last group).
+            alone = begins & (begins << 8) & ((1 << (8 * n)) - 1)
+            if alone:
+                buf += [v + slab[o:o + 20]
+                        for o in (i * hist_rec for i in positions(
+                            (alone & wanted).to_bytes(n, "big")))
+                        if (v := slab[o + sp:o + sp + ORD]) >= floor]
+                cand = (wanted & ~alone).to_bytes(n, "big")
+            i = cand.find(1, b, t)
+            while i >= 0:
+                a = same.rfind(0, b, i + 1)
+                e = same.find(0, i + 1)
+                m = least(slab, a, e)
+                if m is not None and m >= floor:
+                    buf.append(m + slab[a * hist_rec:a * hist_rec + 20])
+                i = cand.find(1, e, t)
+            carried = [slab[t * hist_rec:t * hist_rec + 20],
+                       least(slab, t, n)]
+            opened = base + t
+        base += n
+        if len(buf) >= flush_records or time.monotonic() - last_cp > 300:
+            # Everything before the open group is in a run and named by
+            # the state; the open group is not emitted, so the cursor
+            # points at its first record and a resume redoes only it.
+            flush()
+            state["hist_pos"] = opened
+            store.write_state()
+            last_cp = time.monotonic()
+    if carried is not None:
+        close(carried)                   # the last open group
     flush()
-    state["hist_pos"] = consumed
+    state["hist_pos"] = base
     store.write_state()
 
 

@@ -43,6 +43,7 @@ import pytest
 
 from nodsig import columns as co
 from nodsig import firstreveal as fr
+from nodsig import firstspend as fsp
 from nodsig import graphemit as ge
 from nodsig import nonces as nn
 from nodsig import outpoint_index as oi
@@ -1221,3 +1222,166 @@ def test_the_stream_digest_still_proves_every_run(tmp, monkeypatch, which):
     monkeypatch.setattr(ge, "FP_CHUNK", 64)
     with pytest.raises(ge.GraphError, match="sha256"):
         ge.stream_digest(d)
+
+
+# ---------------------------------------------------------------------------
+# The scan of firstspend: the first spend of every lock of history.
+# ---------------------------------------------------------------------------
+
+def _reference_firstspend_scan(store, hist_path, hist_sha, hist_rec,
+                               flush_records):
+    """firstspend._phase_scan's per-record loop as it was (v3.4.6),
+    without the checkpoint by the clock."""
+    from nodsig.recio import read_fixed
+    state = store.state
+    buf = []
+    consumed = state["hist_pos"]
+    seen_in_group = 0
+    cur_lock = None
+    cur_first = None
+    emit_from = state.get("emit_from", 0)
+
+    def close_group():
+        if cur_first is not None and cur_first >= emit_from:
+            buf.append(cur_first.to_bytes(ORD, "big") + cur_lock)
+
+    def flush():
+        if not buf:
+            return
+        state["run_seq"] += 1
+        name = f"run_{state['run_seq']:06d}_{fsp.LOGICAL}.bin"
+        store.write_run(name, fsp.LOGICAL, buf)
+        buf.clear()
+
+    start = state["hist_pos"]
+    expect = hist_sha if start == 0 else None
+    for rec in read_fixed(hist_path, hist_rec, expect_sha=expect,
+                          start_record=start, error=fsp.FirstSpendError):
+        lock = rec[:20]
+        spender = int.from_bytes(rec[20 + ORD:20 + ORD + ORD], "big")
+        if lock != cur_lock:
+            if cur_lock is not None:
+                close_group()
+            consumed += seen_in_group
+            seen_in_group = 0
+            cur_lock, cur_first = lock, None
+            if len(buf) >= flush_records:
+                flush()
+                state["hist_pos"] = consumed
+                store.write_state()
+        seen_in_group += 1
+        if spender != fsp.UNSPENT and (cur_first is None
+                                       or spender < cur_first):
+            cur_first = spender
+    if cur_lock is not None:
+        close_group()
+    consumed += seen_in_group
+    flush()
+    state["hist_pos"] = consumed
+    store.write_state()
+
+
+def _history_file(path, rnd, n, emit_from, width):
+    """History rows sorted by (lock, out): groups of one row and of many
+    (some longer than any slab of the test), spenders that are zero, on
+    both sides of `emit_from` and on it."""
+    rows = []
+    while len(rows) < n:
+        lock = rnd.randbytes(20)
+        size = rnd.choice((1, 1, 1, 2, 3, rnd.randrange(1, 12),
+                           rnd.randrange(1, 150)))
+        shape = rnd.choice(("any", "any", "unspent", "new", "old"))
+        for out in sorted(rnd.sample(range(1 << 30), size)):
+            sp = rnd.choice((0, emit_from, max(emit_from - 1, 0),
+                             emit_from + 1, rnd.randrange(1, 300),
+                             rnd.randrange(1, 1 << 40),
+                             rnd.choice(TRICKY_CUTS)))
+            if shape == "unspent":
+                sp = 0
+            elif shape == "new":
+                sp = rnd.choice((0, emit_from + rnd.randrange(1000)))
+            elif shape == "old" and emit_from > 1:
+                sp = rnd.randrange(1, emit_from)
+            sp = min(sp, (1 << 40) - 1)
+            rows.append(lock + o5(out) + o5(sp) + rnd.randbytes(width - 30))
+    rows.sort()
+    blob = b"".join(rows)
+    with open(path, "wb") as f:
+        f.write(blob)
+    return rows, hashlib.sha256(blob).hexdigest()
+
+
+def _scan_rows(store, upto=None):
+    runs = store.runs if upto is None else store.runs[:upto]
+    return sorted(r for _, _, rows in runs for r in rows)
+
+
+def test_the_firstspend_scan_emits_what_the_record_loop_emitted(
+        tmp, monkeypatch):
+    rnd = random.Random(71)
+    emitted = silent = resumed = checkpointed = False
+    for trial in range(300):
+        emit_from = rnd.choice((0, 0, 1, rnd.randrange(300),
+                                rnd.randrange(1 << 40),
+                                rnd.choice(TRICKY_CUTS)))
+        width = rnd.choice((30, 37))
+        path = os.path.join(tmp, f"h{trial}.bin")
+        rows, sha = _history_file(path, rnd, rnd.randrange(1, 200),
+                                  emit_from, width)
+        n = len(rows)
+        flush = rnd.choice((1, 2, 5, 1000))
+        first = {"hist_pos": 0, "run_seq": 0, "emit_from": emit_from}
+        if rnd.random() < 0.1 and emit_from == 0:
+            del first["emit_from"]          # a table sealed by 1.x
+        starts = [first]
+        while starts:
+            st = starts.pop()
+            a, b = _ScanStore(dict(st)), _ScanStore(dict(st))
+            _reference_firstspend_scan(a, path, sha, width, flush)
+            monkeypatch.setattr(fsp, "SCAN_SLAB",
+                                width * rnd.choice((1, 2, 3, 7, 64)))
+            fsp._phase_scan(b, path, sha, width, flush)
+            monkeypatch.undo()
+            assert _scan_rows(b) == _scan_rows(a), trial
+            # The runs are cut elsewhere (at the end of a slab), so their
+            # number is not the loop's; where the scan ends is.
+            assert b.state["hist_pos"] == a.state["hist_pos"] == n, trial
+            assert b.state["run_seq"] - st["run_seq"] == len(b.runs), trial
+            assert all(len(r[2]) for r in b.runs), trial
+            emitted = emitted or bool(_scan_rows(a))
+            silent = silent or len(_scan_rows(a)) < n
+            # Every state the scan wrote on the way is one a resume can
+            # start from: the cursor on the first row of a lock, and in
+            # the runs named so far every row of the locks before it,
+            # none of the ones after.
+            for mid in b.states[:-1]:
+                pos = mid["hist_pos"]
+                assert st["hist_pos"] <= pos <= n, trial
+                assert pos in (0, n) or rows[pos][:20] != rows[pos - 1][:20]
+                want = _ScanStore(dict(st))
+                head = os.path.join(tmp, "head.bin")
+                with open(head, "wb") as f:
+                    f.write(b"".join(rows[:pos]))
+                _reference_firstspend_scan(want, head, None, width, 1 << 30)
+                done = mid["run_seq"] - st["run_seq"]
+                assert _scan_rows(b, done) == _scan_rows(want), trial
+                checkpointed = True
+                if st["hist_pos"] == 0 and 0 < pos < n:
+                    starts.append({"hist_pos": pos,
+                                   "run_seq": mid["run_seq"],
+                                   "emit_from": emit_from})
+                    resumed = True
+    assert emitted and silent and resumed and checkpointed
+
+
+def test_the_firstspend_scan_still_proves_the_history(tmp):
+    path = os.path.join(tmp, "h.bin")
+    rows, sha = _history_file(path, random.Random(11), 80, 500, 37)
+    with open(path, "r+b") as f:
+        f.seek(37 * 40 + 33)
+        byte = f.read(1)
+        f.seek(37 * 40 + 33)
+        f.write(bytes([byte[0] ^ 1]))
+    store = _ScanStore({"hist_pos": 0, "run_seq": 0, "emit_from": 500})
+    with pytest.raises(fsp.FirstSpendError, match="sha256"):
+        fsp._phase_scan(store, path, sha, 37, 1000)

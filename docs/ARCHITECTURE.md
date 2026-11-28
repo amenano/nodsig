@@ -298,7 +298,14 @@ first build, where the next txid spent is a few records on). The graph's
 fingerprint hashes every byte twice, into its run's digest and into the
 stream's: the two hashes now run side by side in two threads, so the pass
 takes the wall time of one (276 s to 160 s in a prototype) for the same CPU
-time, on two cores, and the fingerprint is the same number. Nothing
+time, on two cores, and the fingerprint is the same number. The scan of
+`firstspend` read every row of `history` to find the first spend of each lock
+(740 s on an append, where a few thousand locks have one that is new); it now
+finds by columns where the groups of a lock begin and which rows may hold a
+new spender, settles the locks of a single row together, and looks inside a
+longer group only when it holds a candidate. On a first build, where every
+group is looked at, it runs at the loop's speed (parity on synthetic files);
+its checkpoints sit at the end of a slab, still on a lock boundary. Nothing
 moves in the
 formats: the bytes, digests and counts are the loops' own, which the suite pins
 against references written the old way, on random records with slabs small
