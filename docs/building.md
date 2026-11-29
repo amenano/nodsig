@@ -225,9 +225,12 @@ earlier format is read with the release that wrote it (the CHANGELOG names
 it). `index build` refuses a `graph-v1` seal as a parent by name rather than
 sealing an ancestry nobody can rederive from these formats.
 
-`--nonces` costs about 60 GB and roughly 10% of this pass's CPU, measured rather
-than guessed, and records every signature's nonce point with the height that
-published it. Two signatures of one key over two different messages that share a
+`--nonces` adds about 60 GB and between 29% (early blocks) and 41% (recent
+blocks) to the scan's time, measured on the reference road. A scan that emits
+the census, or the graph, runs on the reference road: the native kernel covers
+the archive-only scan, which with the kernel built is about twice as fast (57%
+less time). The census records every signature's nonce point with the height
+that published it. Two signatures of one key over two different messages that share a
 nonce hand out that key to anyone who noticed, so what this sorts together are
 the candidates for that, already public and already computable rather than a
 future risk. Candidates, because the census sees points and not `s`: a point

@@ -1998,8 +1998,8 @@ def add_coemission_args(parser, nonces=False):
                  "directory: one 16-byte record per signature, ~55 GB for "
                  "the whole chain, and the repeated nonce points it sorts "
                  "together are keys recoverable from public data (see "
-                 "nonces.py). Costs about +10%% of this scan's per-input "
-                 "CPU, measured")
+                 "nonces.py). Costs +29%% to +41%% of this scan's time, "
+                 "measured")
 
 
 def build_client(url, rest, cookie_file):

@@ -93,12 +93,15 @@ the header chain that lets the pass's own checks be repeated later.
 ```
 
 `--graph` is optional: leave it out if you only came for the exposure question
-and will never want fees, history or co-spends. It costs disk, not time: the
-pass happens either way, and doing it twice would not.
+and will never want fees, history or co-spends. It costs disk and little time on
+its own (about 6% of the pass, measured between equal roads), but a scan that
+emits it runs on the reference road: the native kernel covers the archive-only
+scan.
 
-`--nonces` is optional on the same terms, with one difference: it costs about
-10% of the pass's CPU as well as its disk, because it reads the signatures the
-other artifacts throw away. It is the one addition here that a later pass could
+`--nonces` is optional on the same terms, with one difference: it adds between
+29% (early blocks) and 41% (recent blocks) to the pass's time as well as about
+60 GB of disk, measured on the reference road, because it reads the signatures
+the other artifacts throw away. It is the one addition here that a later pass could
 not reconstruct, since nothing kept afterwards holds unlocking data. See
 [`nonce-check.md`](nonce-check.md) for what it answers, alone and together with
 the index.
