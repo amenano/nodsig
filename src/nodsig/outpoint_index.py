@@ -229,7 +229,7 @@ from nodsig.artifact import (WallClock, declared_parent,
 from nodsig.hashing import hash160, warn_if_slow_ripemd160
 from nodsig.genstore import GenStore, new_state_fields
 from nodsig.columns import (AtOrAbove, adjacent_differ, all_ff_rows,
-                            flags_or, positions)
+                            field_values, flags_or, positions)
 from nodsig.recio import (IO_CHUNK, atomic_json, budgeted_slab, checked_name,
                           read_json,
                           durable_replace, read_checked_slabs, read_fixed,
@@ -1724,12 +1724,15 @@ class Index:
         self.first_tx = array("q")
         self.first_out = array("q")
         self.times = array("q")
-        for rec in _read_fixed(_positional_path(index_dir, "blocks"),
-                               BLOCK_REC,
-                               self.build["files"]["blocks"]["sha256"]):
-            self.first_tx.append(int.from_bytes(rec[0:5], "big"))
-            self.first_out.append(int.from_bytes(rec[5:10], "big"))
-            self.times.append(int.from_bytes(rec[10:14], "big"))
+        # Read by columns: a step of Python per block, at every opening
+        # of the index, was most of what a single question paid here.
+        for slab in read_checked_slabs(
+                _positional_path(index_dir, "blocks"), BLOCK_REC,
+                self.build["files"]["blocks"]["sha256"],
+                error=OutpointError):
+            field_values(slab, 0, ORD, BLOCK_REC, self.first_tx)
+            field_values(slab, ORD, ORD, BLOCK_REC, self.first_out)
+            field_values(slab, 2 * ORD, 4, BLOCK_REC, self.times)
         self.n_tx = self.build["transactions"]
         self.n_out = self.build["outputs"]
         self.out_rec = OUT_REC

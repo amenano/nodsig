@@ -142,6 +142,27 @@ def test_columns_answer_what_the_loops_answer():
             int.from_bytes(f, "big") for f in fields)
 
 
+def test_field_values_are_the_integers_a_loop_reads():
+    from array import array
+    rng = random.Random(978)
+    for _ in range(60):
+        pre, width, post = rng.randrange(4), rng.randint(1, 7), \
+            rng.randrange(4)
+        rec, n = pre + width + post, rng.randrange(40)
+        slab = bytes(rng.choice((0, 255, rng.randrange(256)))
+                     for _ in range(rec * n))
+        want = array("q", (int.from_bytes(slab[i + pre:i + pre + width],
+                                          "big")
+                           for i in range(0, len(slab), rec)))
+        assert co.field_values(slab, pre, width, rec) == want
+        # Appending to an array that already holds rows keeps them.
+        held = array("q", (5, 6))
+        assert co.field_values(slab, pre, width, rec, held) is held
+        assert held == array("q", (5, 6)) + want
+    with pytest.raises(ValueError):
+        co.field_values(b"\0" * 16, 0, 8, 8)
+
+
 def test_the_largest_field_is_the_one_a_loop_finds():
     # A row left behind on an early byte must stay behind when the best
     # rows hold a zero on the next one: (1,0,0) beats (0,0,7).

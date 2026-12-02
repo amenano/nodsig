@@ -35,6 +35,8 @@ A FLAG STRING is `bytes` with one byte per row, 1 where the row
 answers yes and 0 where it does not; `positions` walks its ones.
 """
 
+import sys
+from array import array
 from functools import lru_cache
 
 # translate() tables: any non-zero byte to 0xFF (a mask byte) or to 1
@@ -48,6 +50,29 @@ def column(slab, off, rec):
     """Byte `off` of every `rec`-byte record of `slab`, as one integer
     (the first record in the most significant byte)."""
     return int.from_bytes(slab[off::rec], "big")
+
+
+def field_values(slab, off, width, rec, into=None):
+    """Every row's big-endian field of `width` bytes (at most 7, so the
+    values fit a signed 64-bit item), appended to `into`, an
+    `array("q")`, or to a new one; the array is returned.
+
+    The field's byte columns are laid, right-aligned, into the columns
+    of an 8-byte-per-row buffer: `width` strided copies instead of a
+    step of Python per row."""
+    if not 1 <= width <= 7:
+        raise ValueError("a field of 1 to 7 bytes")
+    out = array("q") if into is None else into
+    n = len(slab) // rec
+    wide = bytearray(8 * n)
+    for k in range(width):
+        wide[8 - width + k::8] = slab[off + k::rec][:n]
+    part = array("q")
+    part.frombytes(bytes(wide))
+    if sys.byteorder == "little":
+        part.byteswap()
+    out.extend(part)
+    return out
 
 
 def nonzero_rows(slab, off, width, rec, n):
