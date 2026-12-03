@@ -21,6 +21,51 @@ contract, the **CLI** is convenience, and `reveal-archive-v2` inside a tool
 numbered 1.3.0 is not a discrepancy. Artifacts are identified by their
 fingerprint, never by a tag.
 
+## 3.4.8 (opening the index no longer takes a step of Python per block)
+
+A small release of speed for every question that opens the index, and a
+correction of a cost the documents understated: no format moves, no
+fingerprint moves, no command changes.
+
+**Opening the index.** `blocks.bin` is held in memory as three arrays, and
+every command that opens the index (`index lookup` and `check` with an
+index among them) filled them with a step of Python per block: about a million steps on the 2026 chain, at every
+question. The same arrays are now filled a byte column at a time
+(`columns.field_values`), from the same slabs, checked against the same
+sha256, with the same errors.
+
+**What is measured, and what is not yet.** On a laptop, on a synthetic
+`blocks.bin` of 978,310 records, the loop took between 1.0 and 1.4 s and the
+column road takes 0.08 s. It has not yet been timed on the full chain as
+released. A build or an append opens the index a handful of times: this is a
+gain for single questions, not for a pass.
+
+**The same values.** `tests/test_blockwise_equivalence.py` pins the new road
+to the per-record loop on random slabs.
+
+### Command line
+
+Nothing changed.
+
+### Formats
+
+Nothing changed, and no byte of a published artifact moves.
+
+### Do your artifacts still work?
+
+Yes, all of them, as they are, with the same fingerprints.
+
+### Documentation
+
+The README, `docs/ARTIFACTS.md`, `docs/building.md`,
+`docs/build-and-query.md` and the help of `--nonces` said the nonce census
+costs "~10% CPU" of a scan. Measured between equal roads it adds 29% of the
+scan's time on early blocks and 41% on recent ones, and a scan that emits the
+census or the graph runs on the reference road, about half as fast as the
+archive-only scan on the native kernel. `docs/ARTIFACTS.md` also said the
+graph "costs disk, not time": it costs about 6% of the pass between equal
+roads. The documents now say what was measured.
+
 ## 3.4.7 (six more loops over whole files walk them by slabs and columns)
 
 A release of speed for an append and a rewind, with one refusal for an input
