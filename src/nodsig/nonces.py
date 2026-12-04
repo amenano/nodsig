@@ -1372,6 +1372,83 @@ def _height_sample(heights, more=False):
     return out + " …" if more else out
 
 
+def _groups_by_record(stream, min_count, keep_heights):
+    """The groups of a sorted stream of records, one record at a time:
+    the reference walk, and the only one that folds pending runs in or
+    counts a point sighted once as a group (`min_count` 1)."""
+    groups = []
+    current = None
+    scanned = 0
+    for rec in stream:
+        scanned += 1
+        point = rec_point(rec)
+        if current is None or current.point != point:
+            if current is not None and current.count >= min_count:
+                groups.append(current)
+            current = _Group(point, keep_heights)
+        current.add(rec_height(rec), rec_flags(rec))
+    if current is not None and current.count >= min_count:
+        groups.append(current)
+    return groups, scanned
+
+
+def _groups_by_slab(nonces_dir, state, min_count, keep_heights):
+    """The groups of the fused file, walked by slabs: what
+    `_groups_by_record` returns for `min_count` >= 2, in the same order.
+
+    A point sighted once is a row that differs from the row before it
+    and from the row after: all but a few rows in a thousand of the
+    chain's census, and none of them is touched here. `same_as_before`
+    marks the rows that repeat the point of the row before; a group is
+    the row before a marked stretch and the stretch, and only those
+    rows are read one at a time. A stretch that reaches the end of a
+    slab stays open into the next, whose row 0 is settled against the
+    last row of the slab before. The sha is checked as the slabs go
+    past, as `iter_records` checks it.
+    """
+    entry = _merged_entry(state)
+    if entry is None:
+        return [], 0
+    path = os.path.join(nonces_dir, checked_name(entry["file"], NonceError))
+    groups = []
+    scanned = 0
+    current = None              # the group of a stretch still open
+    last = None                 # the last row of the slab before
+    for slab in read_checked_slabs(path, REC, entry["sha256"], TALLY_SLAB,
+                                   error=NonceError):
+        n = len(slab) // REC
+        scanned += n
+        same = bytearray(same_as_before(slab, 0, POINT_LEN, REC, n))
+        if last is not None and slab[:POINT_LEN] == last[:POINT_LEN]:
+            same[0] = 1
+        if current is not None and not same[0]:
+            if current.count >= min_count:
+                groups.append(current)
+            current = None
+        i = same.find(1)
+        while i >= 0:
+            if current is None:
+                first = last if i == 0 else slab[(i - 1) * REC:i * REC]
+                current = _Group(rec_point(first), keep_heights)
+                current.add(rec_height(first), rec_flags(first))
+            end = same.find(0, i)
+            if end < 0:
+                end = n
+            for off in range(i * REC, end * REC, REC):
+                rec = slab[off:off + REC]
+                current.add(rec_height(rec), rec_flags(rec))
+            if end == n:
+                break           # open into the next slab
+            if current.count >= min_count:
+                groups.append(current)
+            current = None
+            i = same.find(1, end)
+        last = bytes(slab[-REC:])
+    if current is not None and current.count >= min_count:
+        groups.append(current)
+    return groups, scanned
+
+
 def run_groups(nonces_dir, min_count=2, limit=20, csv_path=None,
                keep_heights=8, out=sys.stdout):
     """Every nonce point sighted more than once: what the census counts.
@@ -1389,28 +1466,22 @@ def run_groups(nonces_dir, min_count=2, limit=20, csv_path=None,
     state = _load_state(nonces_dir, READ_TAGS)
     # Pending runs are part of the coverage the banner claims, and they
     # are sorted, so folding them in is one heap-merge — the same walk,
-    # over everything the watermark stands for.
+    # over everything the watermark stands for. A fused census with
+    # nothing pending is walked by slabs instead: the same groups, and
+    # a step of Python only for the rows that repeat.
     sources = [iter_records(nonces_dir, state)]
     for run in state["runs"]:
         sources.append(read_fixed(
             os.path.join(nonces_dir, RUNS_DIR,
                          checked_name(run["name"], NonceError, "run")), REC,
             expect_sha=run["sha256"], error=NonceError))
-    reserve_descriptors(len(sources), NonceError)
-    stream = sources[0] if len(sources) == 1 else heapq.merge(*sources)
-    groups = []
-    current = None
-    scanned = 0
-    for rec in stream:
-        scanned += 1
-        point = rec_point(rec)
-        if current is None or current.point != point:
-            if current is not None and current.count >= min_count:
-                groups.append(current)
-            current = _Group(point, keep_heights)
-        current.add(rec_height(rec), rec_flags(rec))
-    if current is not None and current.count >= min_count:
-        groups.append(current)
+    if not state["runs"] and min_count >= 2:
+        groups, scanned = _groups_by_slab(nonces_dir, state, min_count,
+                                          keep_heights)
+    else:
+        reserve_descriptors(len(sources), NonceError)
+        stream = sources[0] if len(sources) == 1 else heapq.merge(*sources)
+        groups, scanned = _groups_by_record(stream, min_count, keep_heights)
 
     groups.sort(key=lambda g: (-g.count, g.point))
     tiny = [g for g in groups if is_tiny(g.point)]

@@ -664,9 +664,9 @@ def _load_manifest(witness_dir):
 def _heights_of_groups(nonces_dir, min_count):
     """Which heights to re-read, and which points to look for there.
 
-    Read out of the sealed census through its ladder, one lookup per
-    group, so this costs a few thousand bucket reads and not a pass over
-    the whole file.
+    Two steps over the sealed census: one pass over the whole file to
+    find the groups (`run_groups`, by slabs), then one lookup per group
+    through the ladder, a few thousand bucket reads, for the heights.
     """
     groups = nn.run_groups(nonces_dir, min_count=min_count, limit=0,
                            keep_heights=0, out=open(os.devnull, "w"))

@@ -949,6 +949,105 @@ def test_the_tallies_still_prove_the_census(tmp):
 
 
 # ---------------------------------------------------------------------------
+# The repeated points of the nonce census: the groups `nonces groups`
+# reports and `nonces resolve` re-reads the blocks of.
+# ---------------------------------------------------------------------------
+
+def _reference_groups(records, min_count, keep):
+    """nonces.run_groups' per-record loop as it was (v3.4.8): what every
+    group holds, in the order of the file."""
+    groups = []
+    current = None
+    for rec in records:
+        point = rec[:nn.POINT_LEN]
+        if current is None or current[0] != point:
+            if current is not None and current[1] >= min_count:
+                groups.append(tuple(current))
+            current = [point, 0, 0, None, None, ()]
+        h = int.from_bytes(rec[nn.POINT_LEN:nn.POINT_LEN + nn.HEIGHT_BYTES],
+                           "big")
+        current[1] += 1
+        current[2] |= rec[nn.REC - 1]
+        if current[3] is None:
+            current[3] = h
+        current[4] = h
+        if len(current[5]) < keep:
+            current[5] += (h,)
+    if current is not None and current[1] >= min_count:
+        groups.append(tuple(current))
+    return groups
+
+
+def _as_tuples(groups):
+    return [(g.point, g.count, g.flags, g.first, g.last, tuple(g.sample))
+            for g in groups]
+
+
+def test_the_groups_by_slab_are_the_groups_of_the_record_loop(
+        tmp, monkeypatch):
+    rnd = random.Random(61)
+    several = carried = False
+    for trial in range(400):
+        records = _census_records(rnd, rnd.randrange(1, 90))
+        d = os.path.join(tmp, f"g{trial}")
+        state = _census(d, records)
+        rows = rnd.choice((1, 2, 3, 7, 64, 1000))
+        min_count = rnd.choice((2, 2, 3, 5))
+        keep = rnd.choice((0, 1, 8))
+        monkeypatch.setattr(nn, "TALLY_SLAB", nn.REC * rows)
+        got, scanned = nn._groups_by_slab(d, state, min_count, keep)
+        monkeypatch.undo()
+        want = _reference_groups(records, min_count, keep)
+        assert _as_tuples(got) == want, trial
+        assert scanned == len(records), trial
+        several = several or len(want) > 1
+        # A run that crosses the end of a slab: the case the walk by
+        # slabs has and the walk by records does not.
+        carried = carried or any(
+            records[i][:nn.POINT_LEN] == records[i - 1][:nn.POINT_LEN]
+            for i in range(rows, len(records), rows))
+    assert several and carried
+
+
+def test_a_group_on_the_first_and_on_the_last_row(tmp, monkeypatch):
+    a, b, c = (bytes([v]) * nn.POINT_LEN for v in (1, 2, 3))
+    rec = lambda p, h, f: p + h.to_bytes(nn.HEIGHT_BYTES, "big") + bytes([f])
+    records = [rec(a, 5, 1), rec(a, 9, 2), rec(b, 7, 1),
+               rec(c, 2, 1), rec(c, 2, 1), rec(c, 300, 2)]
+    for rows in (1, 2, 3, 4, 5, 6, 100):
+        d = os.path.join(tmp, f"edge{rows}")
+        state = _census(d, records)
+        monkeypatch.setattr(nn, "TALLY_SLAB", nn.REC * rows)
+        got, scanned = nn._groups_by_slab(d, state, 2, 8)
+        monkeypatch.undo()
+        assert _as_tuples(got) == [(a, 2, 3, 5, 9, (5, 9)),
+                                   (c, 3, 3, 2, 300, (2, 2, 300))], rows
+        assert scanned == 6
+
+
+def test_the_groups_of_nothing_and_of_no_repeat(tmp):
+    d = os.path.join(tmp, "empty")
+    assert nn._groups_by_slab(d, _census(d, []), 2, 8) == ([], 0)
+    assert nn._groups_by_slab(d, {"files": {}}, 2, 8) == ([], 0)
+    d = os.path.join(tmp, "single")
+    records = sorted(bytes([v]) * nn.REC for v in range(40))
+    assert nn._groups_by_slab(d, _census(d, records), 2, 8) == ([], 40)
+
+
+def test_the_groups_still_prove_the_census(tmp):
+    records = _census_records(random.Random(7), 50)
+    d = os.path.join(tmp, "badgroups")
+    state = _census(d, records)
+    with open(os.path.join(d, "nonces_g0001.bin"), "r+b") as f:
+        f.seek(nn.REC * 20 + 3)
+        byte = f.read(1)
+        f.seek(nn.REC * 20 + 3)
+        f.write(bytes([byte[0] ^ 1]))
+    with pytest.raises(nn.NonceError, match="sha256"):
+        nn._groups_by_slab(d, state, 2, 8)
+
+
+# ---------------------------------------------------------------------------
 # The scan of firstreveal: the archive's keys above the sealed height.
 # ---------------------------------------------------------------------------
 
