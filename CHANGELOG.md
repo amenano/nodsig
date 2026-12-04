@@ -21,6 +21,47 @@ contract, the **CLI** is convenience, and `reveal-archive-v2` inside a tool
 numbered 1.3.0 is not a discrepancy. Artifacts are identified by their
 fingerprint, never by a tag.
 
+## 3.4.9 (the repeated points of the census, without a step of Python per signature)
+
+A small release of speed for `nonces groups` and `nonces resolve`: no format
+moves, no fingerprint moves, no command changes.
+
+**Finding the repeated points.** Both commands begin by walking the whole
+fused census to find the points sighted more than once, and that walk took a
+step of Python per signature: 3.9 billion steps on the 2026 chain, where it
+was measured at 1,276 s of the 1,446 s a `nonces resolve` takes. All but a
+few rows in a thousand are points sighted once. The walk now goes by slabs
+(`columns.same_as_before`, as the fusion's own count already did) and reads
+one at a time only the rows that repeat: the same groups, the same counts,
+the same sampled heights, the same sha256 checked as the bytes go past.
+
+**What is measured, and what is not yet.** On a laptop, on a synthetic
+census of 20 million records, the loop took 27.5 s and the walk by slabs
+2.3 s, of which 1.5 s is reading the file and its sha256. It has not yet
+been timed on the full chain as released.
+
+**Where the loop stays.** A census with runs not yet fused, and
+`--min-count 1`, are still walked a record at a time.
+
+**The same groups.** `tests/test_blockwise_equivalence.py` pins the walk by
+slabs to the per-record loop on random censuses, with groups that open and
+close across the end of a slab.
+
+**A docstring that said the opposite.** `witness._heights_of_groups` claimed
+it made no pass over the whole file. It always made one; it says so now.
+
+### Command line
+
+Nothing changed.
+
+### Formats
+
+Nothing changed, and no byte of a published artifact moves.
+
+### Do your artifacts still work?
+
+Yes, all of them, as they are, with the same fingerprints.
+
 ## 3.4.8 (opening the index no longer takes a step of Python per block)
 
 A small release of speed for every question that opens the index, and a
