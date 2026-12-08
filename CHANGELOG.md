@@ -21,6 +21,48 @@ contract, the **CLI** is convenience, and `reveal-archive-v2` inside a tool
 numbered 1.3.0 is not a discrepancy. Artifacts are identified by their
 fingerprint, never by a tag.
 
+## 3.4.10 (a reveal archive no longer seals a height its files do not reach)
+
+A correction to `archive merge`, found by reading the code for a design
+review and then reproduced: no format moves, no fingerprint moves, no command
+changes.
+
+**What was wrong.** A fusion takes the height it seals from `state.json`.
+Put an older sealed archive back beside a newer state that has no run left
+(a restore that brings back the files and not the state, or a copy taken
+while a fusion ran) and `archive merge` sealed the state's height over the
+older bytes. On the five-block chain of the suite: an archive at height 3
+beside the state of height 5 came out sealed as `1..5` with the files of 3,
+and `archive verify --deep` passed, because nothing in the files says where
+the chain ends. A key revealed only at heights 4 or 5 would then have been
+answered "not revealed up to 5". Present since 3.4.3, where the seal began
+to follow a watermark that moved without writing a run; the two cases looked
+the same.
+
+**It takes a wrong restore to get there.** Scanning and fusing in one
+directory does not produce it.
+
+**What changed.** `state.json` names the seal it stands on (`seal`, the
+manifest's fingerprint). `archive scan`, `archive merge`, `archive verify`
+and the readers that open an archive with its state refuse a state that names another seal than the one on disk, before any file
+is touched. [RevealArchive-v4](docs/formats/RevealArchive-v4.md) has the
+rule.
+
+### Do your artifacts still work?
+
+Yes, all of them, and nothing is rebuilt: no sealed byte and no fingerprint
+moves. A `state.json` written by
+an earlier release has no `seal` and is read as before; the field appears the
+first time this release writes the state. Until then that directory is not
+covered by the check.
+
+**If you ever restored an archive without its state**, compare the
+`coverage.to` of its `manifest.json` with what you know you scanned; an
+archive you built and fused in place is not concerned.
+
+**A manifest edited and re-sealed by hand** is now also noticed by
+`archive verify` when the state beside it still names the original seal.
+
 ## 3.4.9 (the repeated points of the census, without a step of Python per signature)
 
 A small release of speed for `nonces groups` and `nonces resolve`: no format
