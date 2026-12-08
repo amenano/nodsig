@@ -667,7 +667,9 @@ of on the boundaries your download batch size happened to produce.
    unsealed graph records no parent and cannot attest its ancestry; it says so
    and keeps working, but the only fix is to seal and build again.
 2. **Scan and derive with the same perimeter.** `--no-faces` and
-   `--no-cosigners` change what counts as a revelation, so a bitmap made under
+   `--no-cosigners` (flags of `reuse scan`, `archive derive` and
+   `archive crosscheck`; `archive scan` takes neither) change what counts as
+   a revelation, so a bitmap made under
    one reading and a table made under another describe different questions. The
    comparison refuses rather than averaging them. The curve is the one output
    the perimeter cannot make equal between the two roads: `derive --curve`

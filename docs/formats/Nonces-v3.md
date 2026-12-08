@@ -187,7 +187,7 @@ r >= n    likewise: no signature can publish a value at or above the order
 
 Neither is a heuristic; both are the definition. What they cost was measured
 before being adopted: at height 957,301 they remove **at most 79 records out of
-3,727,721,550** (~1.3 KB of 55.55 GB), so they are worth having for correctness
+3,727,721,550** (~1.3 KB of 59.64 GB), so they are worth having for correctness
 and not for space. The true figure is lower still, because the same measurement
 counts every `r` under a null 12-byte prefix, which includes the small but
 legal values the rule keeps.

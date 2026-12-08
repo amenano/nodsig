@@ -69,7 +69,7 @@ the contract.
 ### L0 — format contracts (in `docs/formats/`)
 
 `Headers-v2` (headers/coinbase/coinbase_off), `Graph-v2`, `OutpointIndex-v3`
-(blocks/txids/tx_first_out/txid_index/outputs/spends), `OutpointDerived-v3`
+(blocks/txids/tx_first_out/txid_index/outputs/spender_of/spend_extra), `OutpointDerived-v3`
 (history/tx_inputs/fees), `RevealArchive-v4`, `Nonces-v3`,
 `Nonces-witness-v2`, `FirstSpend-v1`, `FirstReveal-v2`, `BlockStats-v3`,
 `ReuseScan-v2`, `DerivedTimeline-v2`. Each:

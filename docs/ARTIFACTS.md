@@ -108,8 +108,9 @@ not reconstruct, since nothing kept afterwards holds unlocking data. See
 [`nonce-check.md`](nonce-check.md) for what it answers, alone and together with
 the index.
 
-**Keep the perimeter identical between `scan` and `derive`.** `--no-faces` and
-`--no-cosigners` narrow what counts as a revelation; they exist for exploring,
+**Keep the perimeter identical between `reuse scan` and `archive derive`.**
+`--no-faces` and `--no-cosigners` narrow what counts as a revelation
+(`archive scan` takes neither flag); they exist for exploring,
 but a narrowed scan and a full derive describe different questions, and the
 comparison refuses rather than quietly mixing them.
 
@@ -170,7 +171,7 @@ archive); and a release at which it is not run is the release it comes out.
 |---|---|---|---|---|
 | `<snapshot>` | `dumptxoutset` v2 | The UTXO set at one block: the pinned root of every count below | `bitcoin-cli dumptxoutset` | `census`, `reuse prepare` |
 | `census.csv` | CSV | Totals per script type and height band. **Aggregates only**: no individual coin | `census` | a human |
-| `<locks>/` | `locks-v2` | The current locks: sorted digests of unspent outputs, one file per type, sealed with the snapshot's height | `reuse prepare` | `reuse scan`, `reuse verify`, `archive derive/crosscheck` |
+| `<locks>/` | `locks-v2` | The current locks: sorted digests of unspent outputs, each with the satoshis it holds, one file per type, sealed with the snapshot's height | `reuse prepare` | `reuse scan`, `reuse verify`, `archive derive/crosscheck` |
 | ├ `locks_{p2pkh,p2sh,p2wpkh,p2wsh}.bin` | sorted records | One lock type per file | `reuse prepare` | as above |
 | └ `manifest.json` | `locks-v2` | The identity over the four files at the snapshot's height (from `--headers` or `--height`, checked by the first consumer that sees the block), the base hash declared beside it; every reader checks the files before burning a lock | `reuse prepare` | as above |
 | `<archive>/` | `reveal-archive-v4` | Every key and script ever revealed, appendable; answers without its state and without its proof | `archive scan` | `archive merge/verify/derive/crosscheck/curve/lookup`, `check`, `firstreveal build` |
