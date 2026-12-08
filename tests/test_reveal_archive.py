@@ -76,6 +76,19 @@ def check(cond, msg):
         fail(msg)
 
 
+def restate(archive_dir, manifest):
+    """Make the state name `manifest` as the seal it stands on: a build
+    that went wrong, or a forger, writes the pair, not the manifest
+    alone, and a test of what the manifest hides must not be stopped by
+    the state noticing."""
+    path = os.path.join(archive_dir, ra.STATE_NAME)
+    with open(path) as f:
+        state = json.load(f)
+    state["seal"] = manifest["fingerprint"]
+    with open(path, "w") as f:
+        json.dump(state, f)
+
+
 def read_state(archive_dir):
     with open(os.path.join(archive_dir, ra.STATE_NAME)) as f:
         return json.load(f)
@@ -424,6 +437,7 @@ def test_verify(tmp, blocks):
         manifest["fingerprint"] = identity_fingerprint(manifest["identity"])
         manifest["statement"] = statement_digest(manifest)
         write_manifest(manifest)
+        restate(archive, manifest)
 
     # 1. A flipped byte: the digest catches it, no --deep needed.
     data = bytearray(pristine[keys_path])
@@ -498,6 +512,7 @@ def test_verify(tmp, blocks):
     man["fingerprint"] = identity_fingerprint(man["identity"])
     man["statement"] = statement_digest(man)
     write_manifest(man)
+    restate(archive, man)
     ra.run_verify(archive, deep=True)
 
     # 6. A watermark LOWERED below records the archive holds is the one
@@ -1367,6 +1382,95 @@ def test_a_watermark_past_the_seal_withholds_the_fingerprint(tmp):
     check(not view.sealed, "a fingerprint sealed at 3 was offered for 4")
 
 
+def _scan_on(archive, end):
+    server, url = trs.serve(heights_chain())
+    try:
+        ra.run_scan(url, "user:pass", end, archive, batch_size=1,
+                    checkpoint_every=1)
+    finally:
+        server.shutdown()
+
+
+def _listing(archive):
+    return sorted((root[len(archive):], name, os.path.getsize(
+        os.path.join(root, name)))
+        for root, _, names in os.walk(archive) for name in names)
+
+
+def test_an_older_archive_beside_a_newer_state_is_refused(tmp):
+    """The state says how far the scan went and a fusion takes its
+    coverage from there. An archive sealed at 3, put back beside the
+    state of 5 with no run left, used to be sealed as 1..5 over the bytes
+    of 3, and `verify --deep` passed: every "not revealed up to 5" would
+    have been a claim nothing had checked. The state names the seal it
+    stands on, and every command that reads the pair refuses the wrong
+    one, with every file still where it was."""
+    archive = _scan_heights(tmp, "two_moments", end=3)
+    ra.run_merge(archive)
+    at_three = os.path.join(tmp, "two_moments_at_three")
+    shutil.copytree(archive, at_three)
+    _scan_on(archive, 5)
+    ra.run_merge(archive)
+    with open(os.path.join(archive, ra.STATE_NAME)) as f:
+        state_of_five = f.read()
+    shutil.rmtree(archive)
+    shutil.copytree(at_three, archive)
+    with open(os.path.join(archive, ra.STATE_NAME), "w") as f:
+        f.write(state_of_five)
+
+    before = _listing(archive)
+    for what, call in (("merge", lambda: ra.run_merge(archive)),
+                       ("verify", lambda: ra.run_verify(archive)),
+                       ("a reader", lambda: ra.ArchiveView(archive)),
+                       ("scan", lambda: _scan_on(archive, 5))):
+        try:
+            call()
+            fail(f"{what} accepted the state of 5 beside the archive of 3")
+        except ra.ScanError as e:
+            check("two different moments" in str(e),
+                  f"{what} refused, but not for the pair: {e}")
+    check(_listing(archive) == before,
+          "a refusal moved or removed a file")
+    check(ra._load_manifest(archive)["identity"]["coverage"]["to"] == 3,
+          "the seal moved")
+
+    # Without the state the archive of 3 is what it says it is, and grows.
+    os.remove(os.path.join(archive, ra.STATE_NAME))
+    _scan_on(archive, 5)
+    ra.run_merge(archive)
+    ra.run_verify(archive, deep=True)
+    rebuilt = _scan_heights(tmp, "two_moments_oneshot", end=5)
+    ra.run_merge(rebuilt)
+    check(ra._load_manifest(archive)["fingerprint"]
+          == ra._load_manifest(rebuilt)["fingerprint"],
+          "the archive grown again from 3 is not the archive at 5")
+
+
+def test_a_state_written_before_the_seal_was_named_still_works(tmp):
+    """A state from an earlier release carries no `seal`: it makes no
+    claim, is read as it was, and gains the field at the next write. The
+    stretch that reveals nothing (height 4) still moves the seal."""
+    archive = _scan_heights(tmp, "no_seal_field", end=3)
+    ra.run_merge(archive)
+    _scan_on(archive, 4)
+    path = os.path.join(archive, ra.STATE_NAME)
+    with open(path) as f:
+        state = json.load(f)
+    check(state["seal"] == ra._load_manifest(archive)["fingerprint"],
+          "a scan did not carry the seal it started on")
+    del state["seal"]
+    with open(path, "w") as f:
+        json.dump(state, f)
+    check(ra.ArchiveView(archive).watermark == 4, "the old state was not read")
+    ra.run_merge(archive)
+    manifest = ra._load_manifest(archive)
+    check(manifest["identity"]["coverage"]["to"] == 4,
+          "a stretch that revealed nothing did not move the seal")
+    with open(path) as f:
+        check(json.load(f)["seal"] == manifest["fingerprint"],
+              "the fusion did not name the seal it wrote")
+
+
 def test_a_never_revealed_key_stays_absent(tmp):
     archive = _scan_heights(tmp, "absent")
     check(rs.hash160(trs.PUB5) not in archive_records(archive, "keys"),
@@ -2017,6 +2121,7 @@ def test_deep_verify_refuses_a_script_the_chain_never_proved(tmp):
     man["statement"] = statement_digest(man)
     with open(os.path.join(d, ra.MANIFEST_NAME), "w") as f:
         json.dump(man, f)
+    restate(d, man)
     proof["build"]["parent"]["fingerprint"] = man["fingerprint"]
     proof["statement"] = statement_digest(proof)
     with open(os.path.join(d, ra.PROOF_DIR, ra.MANIFEST_NAME), "w") as f:

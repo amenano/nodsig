@@ -761,7 +761,44 @@ def _state_from_seal(manifest):
     return {"format": FORMAT_TAG,
             "last_height": manifest["identity"]["coverage"]["to"],
             "last_block_hash": manifest["build"]["last_block_hash"],
-            "stats": {}, "runs": []}
+            "stats": {}, "runs": [], "seal": manifest["fingerprint"]}
+
+
+def _check_seal(state, manifest):
+    """Raise unless the state stands on the seal beside it.
+
+    A state says how far the scan went; the manifest says what the files
+    hold. Nothing else ties the two, and a fusion takes its coverage
+    from the state: an older archive put back beside a newer state with
+    no run left would be sealed at the state's height over the older
+    bytes, and every "not revealed up to H" would inherit it. That
+    cannot be told from a stretch that revealed nothing, which also
+    moves the watermark and writes no run, unless the state names the
+    seal it was written on. So it does: `seal` is the fingerprint of the
+    manifest that was there, or None when there was none.
+
+    One other pair is the crash window of the commit: the manifest is
+    one fusion ahead of the state, was fused onto the seal the state
+    names, and covers exactly the state's watermark. A state written
+    before this field existed carries no claim and is read as it was."""
+    if state is None or "seal" not in state:
+        return
+    on_disk = manifest["fingerprint"] if manifest else None
+    if state["seal"] == on_disk:
+        return
+    if (manifest is not None
+            and manifest["build"].get("fused_onto") == state["seal"]
+            and manifest["identity"]["coverage"]["to"]
+            == state["last_height"]):
+        return
+    named = "no seal" if state["seal"] is None else f"{state['seal'][:16]}…"
+    found = "no manifest" if on_disk is None else f"{on_disk[:16]}…"
+    raise ScanError(
+        f"{STATE_NAME} was written on {named} and the archive beside it "
+        f"is {found}: the state and the files are of two different "
+        "moments (an archive restored without its state, or a copy taken "
+        "while a fusion ran). Restore the pair that belongs together; a "
+        f"sealed archive also reads and grows without its {STATE_NAME}")
 
 
 def _cat_file(manifest, cat):
@@ -938,6 +975,8 @@ def run_scan(rpc_url, auth, end_height, archive_dir,
         state = _state_from_seal(manifest)
         print(f"growing a sealed archive from its watermark "
               f"{state['last_height']:,}", file=sys.stderr)
+    _check_seal(state, manifest)
+    seal = manifest["fingerprint"] if manifest else None
     if manifest is not None:
         if _in_fusion_window(state, manifest, _load_proof(archive_dir)):
             raise ScanError(
@@ -1082,6 +1121,8 @@ def run_scan(rpc_url, auth, end_height, archive_dir,
             # native kernel, the Python reference, or both. Information,
             # never identity: the two write the same bytes.
             "kernels": sorted(kernels | {"native" if native else "python"}),
+            # The seal this state stands on (`_check_seal`).
+            "seal": seal,
         }
         # The pass's own seconds, accumulated across resumes because the
         # total lives in the state and the state is what survives a kill.
@@ -1262,6 +1303,9 @@ def run_merge(archive_dir):
     manifest = _load_manifest(archive_dir)
     proof = _load_proof(archive_dir)
     proof_dir = _proof_dir(archive_dir)
+    # Before anything is removed: a state of another moment is refused
+    # with every file still where it was.
+    _check_seal(state, manifest)
     # The sweep comes first, as it always did: a fusion killed while it
     # deleted the generation it had just superseded leaves files no
     # manifest names, and a merge with nothing to fuse is where they go.
@@ -1429,6 +1473,7 @@ def run_merge(archive_dir):
     # outside the archive is refused instead of removing it.
     consumed = [_run_path(archive_dir, run["name"]) for run in state["runs"]]
     state["runs"] = []
+    state["seal"] = new_manifest["fingerprint"]
     atomic_json(os.path.join(archive_dir, STATE_NAME), state)
     for path in consumed:
         os.remove(path)
@@ -1658,6 +1703,11 @@ def run_verify(archive_dir, deep=False):
         if deep:
             _audit_proof(archive_dir, manifest, proof)
 
+    # After the manifest has been judged on its own: a manifest that is
+    # wrong is reported as that, and only a sound one is then held
+    # against the state beside it.
+    _check_seal(state, manifest)
+
     # The fingerprint above covers the merged base. Runs written since
     # are part of every answer the archive gives and part of no
     # fingerprint at all, so a report that ended here would let a
@@ -1761,6 +1811,7 @@ class ArchiveView:
                 raise ScanError(f"no {STATE_NAME} and no {MANIFEST_NAME} in "
                                 f"{archive_dir}: run `scan` first")
             state = _state_from_seal(self.manifest)
+        _check_seal(state, self.manifest)
         self.state = state
         self.runs = state["runs"]
         self.watermark = state["last_height"]

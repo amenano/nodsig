@@ -356,6 +356,26 @@ coverage and the block at the watermark from `build.last_block_hash`. With its
 must link to that hash, and the fusion needs the proof it was sealed with. A
 scan refuses to grow an archive whose proof is missing or is another archive's.
 
+## The state names the seal it stands on
+
+`state.json` is working state, outside every fingerprint: how far the scan
+went, the runs not yet fused. Since 3.4.10 it also carries `seal`, the
+fingerprint of the `manifest.json` that was beside it when it was written
+(`null` before the first fusion). `scan`, `merge`, `verify` and the readers
+that open the state refuse a state whose `seal` is not the manifest on disk: an archive restored
+from a backup without its state, or copied while a fusion ran, is two
+different moments of the same directory, and a fusion that took its coverage
+from the newer state would seal the older bytes under it. The one other pair
+accepted is the commit window of a fusion (the manifest was fused onto the
+seal the state names, and covers exactly the state's watermark), which
+`merge` finishes.
+
+A state written by an earlier release has no `seal`: it makes no claim, is
+read as before, and gains the field the next time `scan` or `merge` writes
+it. The remedy for a refused pair is to restore the state that belongs to the
+archive, or to remove `state.json` when no run is pending: a sealed archive
+reads and grows without it.
+
 ## Watermark & manifest
 
 `manifest.json` follows the shared shape in
