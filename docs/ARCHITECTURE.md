@@ -3,7 +3,8 @@
 > The architecture map of the project: the mental model in one page. Per-contract
 > detail lives in `docs/contracts/`, byte formats in `docs/formats/`, the type
 > vocabulary in `docs/types.md`, and the artifacts themselves — what produces
-> each, what reads it, what it costs — in [`docs/ARTIFACTS.md`](ARTIFACTS.md).
+> each, what reads it, what it costs — in [`docs/ARTIFACTS.md`](ARTIFACTS.md),
+> and as diagrams in [`docs/map.md`](map.md).
 
 ## 0. Why this architecture (the project's "signature")
 

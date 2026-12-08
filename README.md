@@ -409,7 +409,10 @@ are properties of the formats rather than of the code.
 order, with nothing else, to keep open while a build runs, and the three
 places where doing things in the wrong order costs a rebuild.
 [`docs/ARTIFACTS.md`](docs/ARTIFACTS.md) is the map: what each artifact is,
-which command produces it, which read it, and which parts you can skip. For
+which command produces it, which read it, and which parts you can skip.
+[`docs/map.md`](docs/map.md) draws the same things: the build flow and which
+commands need the node, the declared parents, the files inside each artifact
+and which query reads which. For
 a first contact at a fraction of these costs, the same sequence on a small
 early slice is [`docs/quickstart.md`](docs/quickstart.md); for a wallet
 rather than one address, `check --address-book` and

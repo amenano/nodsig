@@ -6,7 +6,9 @@ then read it, and what you can skip. This is that map.
 
 Byte layouts are in [`formats/`](formats/); the interfaces that read them are in
 [`contracts/`](contracts/); the commands themselves, in the order they are run,
-are in [`build-and-query.md`](build-and-query.md). Directory names below are
+are in [`build-and-query.md`](build-and-query.md); the same map as diagrams,
+down to the files and to which query reads which, is in [`map.md`](map.md).
+Directory names below are
 placeholders: every one of them is a path you choose on the command line.
 
 ## What this version emits, and what it still reads

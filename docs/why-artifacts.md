@@ -195,4 +195,6 @@ node. Those solve a different problem: script history, to serve a wallet.
   not, artifact by artifact.
 - [`ARTIFACTS.md`](ARTIFACTS.md): what each artifact is, who reads it, how large
   it gets, and which parts you can skip.
+- [`map.md`](map.md): the build flow, the declared parents, the files and the
+  queries, as diagrams with their tables.
 - [`../README.md`](../README.md): the build sequence and its measured costs.
